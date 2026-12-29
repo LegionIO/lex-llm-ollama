@@ -61,7 +61,7 @@ module Legion
             payload[:tools] = format_tools(request.tools) unless request.tools.to_h.empty?
             apply_options(payload, request.params)
             apply_thinking_config(payload, request)
-            apply_response_format(payload, request.params)
+            payload[:format] = response_format_for(params: request.params)
 
             log.debug do
               "[llm][ollama-translator] action=render_request model=#{model} stream=#{request.stream} " \
@@ -164,6 +164,23 @@ module Legion
             end
 
             options
+          end
+
+          # Ollama accepts the JSON Schema itself, not the canonical named
+          # json_schema envelope. Both render boundaries use this mapping.
+          def response_format_for(params:, schema: nil)
+            format = schema || (params.response_format if params.is_a?(Legion::Extensions::Llm::Canonical::Params))
+            format = format.to_h if format && !format.is_a?(Hash) && format.respond_to?(:to_h)
+            return format unless format.is_a?(Hash)
+
+            type = format[:type] || format['type']
+            return 'json' if type.to_s == 'json_object'
+            return nil if type.to_s == 'text'
+
+            envelope = format[:json_schema] || format['json_schema'] || format
+            return envelope unless envelope.is_a?(Hash)
+
+            envelope[:schema] || envelope['schema'] || envelope
           end
 
           private
@@ -296,21 +313,6 @@ module Legion
             return unless request.thinking.is_a?(Canonical::Thinking::Config)
 
             payload[:think] = request.thinking.enabled?
-          end
-
-          # -- Response format --
-
-          def apply_response_format(payload, params)
-            return unless params.is_a?(Canonical::Params) && params.response_format
-
-            format_value = params.response_format
-            payload[:format] = if format_value.is_a?(Hash)
-                                 schema = format_value[:schema] || format_value['schema'] ||
-                                          format_value[:json_schema] || format_value['json_schema']
-                                 schema || format_value
-                               else
-                                 format_value
-                               end
           end
 
           # -- Response parsing --

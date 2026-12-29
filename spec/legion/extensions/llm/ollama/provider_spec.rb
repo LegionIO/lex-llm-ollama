@@ -321,5 +321,62 @@ final answer')
       payload = render([message])
       expect(payload[:messages].first).to eq(role: 'tool', content: 'result', tool_call_id: 'call_1')
     end
+
+    context 'with structured output (Executor-shaped response_format)' do
+      let(:json_schema) do
+        {
+          type: 'json_schema',
+          json_schema: {
+            name: 'review',
+            schema: {
+              type: 'object',
+              properties: { score: { type: 'integer' }, summary: { type: 'string' } },
+              required: %w[score summary]
+            }
+          }
+        }
+      end
+
+      it 'unwraps the canonical json_schema envelope into the raw schema for the Ollama format key' do
+        params = Legion::Extensions::Llm::Canonical::Params.build(response_format: json_schema)
+        payload = render([user_message], params: params)
+
+        expect(payload[:format]).to eq(
+          type: 'object',
+          properties: { score: { type: 'integer' }, summary: { type: 'string' } },
+          required: %w[score summary]
+        )
+      end
+
+      it 'renders the raw schema directly when passed as the schema kwarg (legacy path)' do
+        raw_schema = { type: 'object', properties: { name: { type: 'string' } } }
+        payload = render([user_message], schema: raw_schema)
+
+        expect(payload[:format]).to eq(raw_schema)
+      end
+
+      it 'renders json_object type as the bare "json" string' do
+        params = Legion::Extensions::Llm::Canonical::Params.build(
+          response_format: { type: 'json_object' }
+        )
+        payload = render([user_message], params: params)
+
+        expect(payload[:format]).to eq('json')
+      end
+
+      it 'omits the format key when response_format type is text' do
+        params = Legion::Extensions::Llm::Canonical::Params.build(
+          response_format: { type: 'text' }
+        )
+        payload = render([user_message], params: params)
+
+        expect(payload).not_to have_key(:format)
+      end
+
+      it 'omits the format key when neither schema nor response_format is present' do
+        payload = render([user_message])
+        expect(payload).not_to have_key(:format)
+      end
+    end
   end
 end

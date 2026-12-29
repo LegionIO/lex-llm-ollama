@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.10] - 2026-12-28
+
+### Fixed
+- Send canonical structured-output schemas as the Ollama chat `format` and carry single-submission policy as a transport option, not a model parameter.
+
 ## [0.3.7] - 2025-08-25
 
 ### Fixed

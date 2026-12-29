@@ -21,7 +21,7 @@ module Legion
             # operations. Anything else the fleet passes (sampling scalars,
             # `temperature` — a Canonical::Params member, 05 O4) is folded into
             # Canonical::Params at the dispatch boundary.
-            COMPLETION_NAMED_KEYS = %i[tools schema thinking tool_prefs headers].freeze
+            COMPLETION_NAMED_KEYS = %i[tools schema thinking tool_prefs headers submit_once].freeze
             EMBED_NAMED_KEYS = %i[dimensions headers].freeze
 
             def initialize(instance_cfg:, logger:, provider: nil)

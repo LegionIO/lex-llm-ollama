@@ -52,4 +52,81 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Translator do
       expect { translator.options_for(params) }.not_to raise_error
     end
   end
+
+  describe '#render_request structured output' do
+    let(:base_request_hash) do
+      {
+        messages: [{ role: 'user', content: 'hello' }],
+        stream: false,
+        metadata: { model: 'qwen3:8b' }
+      }
+    end
+
+    it 'unwraps the canonical json_schema envelope into the Ollama format key' do
+      schema = {
+        type: 'json_schema',
+        json_schema: {
+          name: 'review',
+          schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] }
+        }
+      }
+      params = canonical::Params.build(response_format: schema)
+      request = canonical::Request.from_hash(base_request_hash.merge(params: params.to_h))
+      wire = translator.render_request(request)
+
+      expect(wire[:format]).to eq(type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'])
+    end
+
+    it 'omits the format key when no response_format is present' do
+      request = canonical::Request.from_hash(base_request_hash)
+      wire = translator.render_request(request)
+
+      expect(wire).not_to have_key(:format)
+    end
+  end
+
+  describe '#response_format_for' do
+    it 'extracts the raw schema from the canonical json_schema envelope' do
+      format = {
+        type: 'json_schema',
+        json_schema: {
+          name: 'score',
+          schema: { type: 'object', properties: { v: { type: 'integer' } } }
+        }
+      }
+      expect(translator.response_format_for(params: nil, schema: format)).to eq(
+        type: 'object', properties: { v: { type: 'integer' } }
+      )
+    end
+
+    it 'returns the raw schema unchanged when no envelope wraps it' do
+      raw = { type: 'object', properties: { x: { type: 'string' } } }
+      expect(translator.response_format_for(params: nil, schema: raw)).to eq(raw)
+    end
+
+    it 'maps json_object type to the bare "json" string' do
+      expect(translator.response_format_for(params: nil, schema: { type: 'json_object' })).to eq('json')
+    end
+
+    it 'returns nil for text type' do
+      expect(translator.response_format_for(params: nil, schema: { type: 'text' })).to be_nil
+    end
+
+    it 'reads response_format from Canonical::Params when no schema kwarg is given' do
+      params = canonical::Params.build(
+        response_format: { type: 'json_schema', json_schema: { schema: { type: 'object' } } }
+      )
+      expect(translator.response_format_for(params: params)).to eq(type: 'object')
+    end
+
+    it 'prefers the explicit schema kwarg over Params response_format' do
+      params = canonical::Params.build(response_format: { type: 'json_object' })
+      explicit = { type: 'object', properties: {} }
+      expect(translator.response_format_for(params: params, schema: explicit)).to eq(explicit)
+    end
+
+    it 'returns nil when both params and schema are absent' do
+      expect(translator.response_format_for(params: nil)).to be_nil
+    end
+  end
 end

@@ -64,6 +64,46 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     registry.snapshot.each_instance.map { |record| record.instance_key.instance_id }
   end
 
+  describe 'structured_output capability evidence' do
+    def publish_model(detail:, model: 'example:latest', **)
+      configure_instances(alpha: { base_url: 'http://127.0.0.1:11435', tier: :direct })
+      connection = instance_double(Faraday::Connection)
+      response = instance_double(Faraday::Response, status: 200, body: Legion::JSON.dump(detail))
+      allow(connection).to receive(:post).with('/api/show', Legion::JSON.dump({ model: model })).and_return(response)
+      allow(described_class).to receive_messages(check_health: healthy, fetch_raw_models: [{ name: model }],
+                                                 build_detail_connection: connection)
+      runner.refresh
+      registry.snapshot.each_lane.first
+    end
+
+    it 'advertises structured_output as :supported for a chat model with enrichment detail' do
+      detail = { capabilities: ['completion'], model_info: { 'general.architecture': 'llama' } }
+      lane = publish_model(detail: detail, model: 'llama3.1:8b')
+      evidence = lane.capability_evidence[:structured_output]
+      expect(evidence.status).to eq(:supported)
+      expect(evidence.source).to eq(:provider_implementation)
+    end
+
+    it 'advertises structured_output as :unsupported for an embedding model' do
+      detail = { capabilities: ['embedding'], model_info: { 'general.architecture': 'bert',
+                                                            'bert.embedding_length': 768 } }
+      lane = publish_model(detail: detail, model: 'nomic-embed:latest')
+      evidence = lane.capability_evidence[:structured_output]
+      expect(evidence.status).to eq(:unsupported)
+      expect(evidence.source).to eq(:provider_implementation)
+    end
+
+    it 'keeps structured_output :unknown when no enrichment detail is available' do
+      configure_instances(alpha: { base_url: 'http://127.0.0.1:11435', tier: :direct })
+      stub_boundaries(readiness_result: healthy, models: [{ name: 'qwen3:8b' }])
+      runner.refresh
+      lane = registry.snapshot.each_lane.first
+      evidence = lane.capability_evidence[:structured_output]
+      expect(evidence.status).to eq(:unknown)
+      expect(evidence.source).to eq(:default_false)
+    end
+  end
+
   # ── D3: only operator-configured instances are registered ──────────────────
 
   describe 'unconfigured phantom handling (D3)' do

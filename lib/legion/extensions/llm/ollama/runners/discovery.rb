@@ -201,6 +201,9 @@ module Legion
               evidence[:tools] = resolve_tools_evidence(detail: detail)
               evidence[:thinking] = resolve_thinking_evidence(detail: detail)
               evidence[:vision] = resolve_vision_evidence(model_data: model_data)
+              evidence[:structured_output] = resolve_structured_output_evidence(
+                model_name: model_name, model_data: model_data, detail: detail
+              )
               if embedding_model?(model_name: model_name, model_data: model_data)
                 evidence[:embedding] =
                   cap_evidence(capability: :embedding, status: :supported, source: :provider_implementation)
@@ -243,6 +246,27 @@ module Legion
               else
                 cap_evidence(capability: :vision, status: :unknown, source: :default_false)
               end
+            end
+
+            # Ollama chat models support structured output (the `format`
+            # parameter) natively — the provider renders the JSON schema
+            # directly. Embedding models don't use it; without /api/show
+            # detail, evidence is :unknown until the next probe enriches it.
+            def resolve_structured_output_evidence(model_name:, model_data:, detail:)
+              if embedding_model?(model_name: model_name, model_data: model_data)
+                return cap_evidence(capability: :structured_output, status: :unsupported,
+                                    source: :provider_implementation)
+              end
+
+              # Without enrichment detail we cannot confirm the model's
+              # suitability — stay :unknown rather than guess.
+              unless detail
+                return cap_evidence(capability: :structured_output, status: :unknown,
+                                    source: :default_false)
+              end
+
+              cap_evidence(capability: :structured_output, status: :supported,
+                           source: :provider_implementation)
             end
 
             def embedding_model?(model_name:, model_data:)

@@ -149,7 +149,7 @@ module Legion
               stream: stream,
               think: think_enabled?(thinking),
               keep_alive: ollama_keep_alive,
-              format: schema_format(schema),
+              format: translator.response_format_for(params: params, schema: schema),
               options: translator.options_for(params),
               tools: format_tools(tools),
               tool_choice: tool_choice(tool_prefs)
@@ -272,12 +272,6 @@ module Legion
             content.filter_map do |block|
               block.is_a?(Canonical::ContentBlock) && block.type == :image ? block.data : nil
             end
-          end
-
-          def schema_format(schema)
-            return nil unless schema
-
-            schema.respond_to?(:to_h) ? schema.to_h.fetch(:schema, schema.to_h) : schema
           end
 
           def format_tools(tools)
