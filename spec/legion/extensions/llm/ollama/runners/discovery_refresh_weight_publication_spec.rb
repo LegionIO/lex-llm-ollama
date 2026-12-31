@@ -18,22 +18,28 @@ require 'legion/extensions/llm/ollama/runners/discovery'
 RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
   let(:runner) { described_class }
   let(:registry) { Legion::Extensions::Llm::Inventory::Registry }
-  let(:root_settings) { Legion::Settings.loader.settings }
   let(:provider_settings) { root_settings[:extensions][:llm][:ollama] }
+
+  def root_settings = Legion::Settings.loader.settings
 
   before do
     registry.reset!
     # The runner module carries process-local working state (states) that
     # outlives registry.reset!; drop it for a fresh pass per example.
     described_class.reset_state!
-    @previous_llm_settings = root_settings[:llm]
     root_settings[:llm] = { routing: { tier_weights: { local: 140 } } }
     provider_settings.clear
   end
 
   after do
     provider_settings.clear
-    root_settings[:llm] = @previous_llm_settings
+  end
+
+  around do |example|
+    previous = root_settings[:llm]
+    example.run
+  ensure
+    root_settings[:llm] = previous
   end
 
   def healthy
@@ -44,14 +50,14 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     Legion::Extensions::Llm::Inventory::ReadinessResult.new(ready: false, reason: 'down')
   end
 
-  def configure_alpha(weight: nil, models: nil)
+  def configure_alpha(weight: nil, models: nil, **)
     instance = { base_url: 'http://127.0.0.1:11435', tier: :local }
     instance[:weight] = weight unless weight.nil?
     instance[:models] = models unless models.nil?
     provider_settings[:instances] = { alpha: instance }
   end
 
-  def stub_catalog(readiness_result: healthy, model: 'qwen3:8b')
+  def stub_catalog(readiness_result: healthy, model: 'qwen3:8b', **)
     allow(described_class).to receive_messages(
       check_health: readiness_result,
       fetch_model_detail_safe: nil,
@@ -77,7 +83,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     registry.snapshot.lanes_for(instance_key: alpha_key).first
   end
 
-  def build_draft(model: 'qwen3:8b')
+  def build_draft(model: 'qwen3:8b', **)
     allow(described_class).to receive(:fetch_model_detail_safe).and_return(nil)
     described_class.build_offering_draft(
       model_id: model,

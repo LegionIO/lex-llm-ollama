@@ -19,16 +19,19 @@ module Legion
           # execution resolves the callable from the SSOT registry (the
           # legacy provider-object path is gone).
           module FleetWorker
-            module_function
+            extend Legion::Logging::Helper
 
-            def handle_fleet_request(**opts)
-              Legion::Extensions::Llm::Fleet::ProviderResponder.call(
+            def self.handle_fleet_request(**opts)
+              log.info { '[ollama][fleet] action=request_received' }
+              result = Legion::Extensions::Llm::Fleet::ProviderResponder.call(
                 payload: opts,
-                provider_family: Ollama::PROVIDER_FAMILY,
+                provider_family: Legion::Extensions::Llm::Ollama::PROVIDER_FAMILY,
                 registry: Legion::Extensions::Llm::Inventory::Registry,
                 delivery: opts[:delivery],
                 properties: opts[:properties]
               )
+              log.info { '[ollama][fleet] action=request_handled' }
+              result
             end
           end
         end

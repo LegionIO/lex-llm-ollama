@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.14] - 2026-12-31
+
+### Fixed
+- Use native live extension settings, preserve legacy positional hooks, and accept additive keyword context on owned keyword interfaces.
+- Keep discovery implementation outside reflected runner operations; retain singleton-only opt-in fleet execution without exposing raw envelopes as MCP tools.
+- Respect native completion/embedding evidence independently of aliases, preserve the prior missing-list fallback, and keep explicitly empty or malformed capability lists unknown.
+- Retain the last published snapshot for malformed catalogs, distinguish explicitly empty catalogs, and fail malformed stream frames through the native error path.
+- Preserve a single admitted canonical image in both wire renderers without stringifying its data into visible text.
+- Strengthen native operational logging and remove private implementation copies and unneeded lint suppressions without changing connection retry ownership.
+
+### Development
+- Share native protocol projections and real conformance fixtures; use real settings/exception helpers and require the complete published conformance kit.
+
 ## [0.3.13] - 2026-12-31
 
 ### Fixed

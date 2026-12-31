@@ -5,6 +5,7 @@ require 'legion/extensions/llm/ollama/provider'
 require 'legion/extensions/llm/ollama/translator'
 require 'legion/extensions/llm/ollama/version'
 require 'legion/logging/helper'
+require 'legion/settings/helper'
 require 'legion/extensions/llm/ollama/helpers/callable'
 require 'legion/extensions/llm/ollama/actors/discovery'
 
@@ -14,6 +15,7 @@ module Legion
       # Ollama provider extension namespace.
       module Ollama
         extend Legion::Logging::Helper
+        extend Legion::Settings::Helper
         extend Legion::Extensions::Llm::AutoRegistration
 
         PROVIDER_FAMILY = :ollama
@@ -37,8 +39,15 @@ module Legion
           )
         end
 
+        # Discovery is local state ownership. The explicitly configured fleet
+        # subscription remains a literal actor; helpers must not spawn queues.
+        def self.remote_invocable?(**) = false
+
+        # Raw fleet protocol envelopes are not human-facing MCP tools.
+        def self.mcp_tools?(**) = false
+
         def self.provider_class
-          Provider
+          Legion::Extensions::Llm::Ollama::Provider
         end
 
         # Single source of truth for Ollama instance discovery. The SSOT
@@ -51,7 +60,7 @@ module Legion
 
         def self.configured_instances
           instances = {}
-          cfg_instances = CredentialSources.setting(:extensions, :llm, :ollama, :instances)
+          cfg_instances = settings[:instances]
           return instances unless cfg_instances.is_a?(Hash)
 
           cfg_instances.each do |name, config|
@@ -64,12 +73,9 @@ module Legion
         end
 
         # Only instances the operator actually configured are claimable.
-        # The synthetic instances.default section (provider_settings nests
-        # the extension's own instance defaults there) is skipped with a
-        # once-per-boot warn while it is still the unmodified extension
-        # default — an unconfigured phantom must never be auto-registered,
-        # and a localhost endpoint is never a fallback identity.
-        def self.claimable_instance_config(name:, config:)
+        # Only entries actually present in the native settings tree are read.
+        # No port scan or endpoint fallback creates another instance.
+        def self.claimable_instance_config(name:, config:, **)
           return nil unless config.is_a?(Hash)
 
           normalized = normalize_instance_config(config)
@@ -83,26 +89,32 @@ module Legion
           normalized.merge(capabilities: {}, provider_capabilities: { streaming: true })
         end
 
-        # The synthetic default is the extension's OWN registered instance
+        # Compatibility comparison for the extension's own registered instance
         # defaults (endpoint http://127.0.0.1:11434 + fleet/limits blocks),
-        # deep-merged into instances.default by provider_settings. It is
-        # "configured" only when the operator changed something.
-        def self.unconfigured_default?(name:, normalized:)
+        # deep-merged into instances.default by provider_settings. This
+        # comparison does not create or suppress configured instances.
+        def self.unconfigured_default?(name:, normalized:, **)
           name.to_sym == :default && normalized == normalized_synthetic_default_instance
         end
 
         def self.normalized_synthetic_default_instance
           @normalized_synthetic_default_instance ||= normalize_instance_config(
-            default_settings.dig(:instances, :default) || {}
+            default_settings[:instances][:default]
           )
         end
 
         def self.normalize_instance_config(config)
-          normalized = config.to_h.transform_keys { |key| key.respond_to?(:to_sym) ? key.to_sym : key }
+          raw = config.to_h.transform_keys { |key| key.respond_to?(:to_sym) ? key.to_sym : key }
+          tier = raw.delete(:tier)
+          normalized = default_settings[:instances][:default].slice(:tier).merge(raw)
+          normalized[:tier] = tier unless tier.nil?
+          normalize_endpoint_aliases(normalized: normalized)
+        end
+
+        def self.normalize_endpoint_aliases(normalized:, **)
           normalized[:base_url] ||= normalized.delete(:ollama_api_base)
           normalized[:base_url] ||= normalized.delete(:api_base)
           normalized[:base_url] ||= normalized.delete(:endpoint)
-          normalized[:tier] ||= :local
           normalized
         end
       end

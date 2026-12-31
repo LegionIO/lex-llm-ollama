@@ -74,8 +74,6 @@ class RecordingOllamaProvider
     @disconnected = true
   end
 
-  private
-
   def base
     @base ||= Legion::Extensions::Llm::Ollama::Provider.new({})
   end
@@ -134,18 +132,18 @@ class OllamaSsotHarness
   # (Pipeline#claim_and_activate_instance) uses name.to_s as
   # InstanceKey.instance_id, the key the router uses for instances.<name>
   # settings lookups.
-  def instance_id(instance_config:)
+  def instance_id(instance_config:, **)
     instance_config.fetch(:name).to_s
   end
 
   # Delegates to the runner's PRODUCTION physical-id derivation — the
   # secondary dedup/diagnostics field, not identity.
-  def physical_id(instance_config:)
+  def physical_id(instance_config:, **)
     Legion::Extensions::Llm::Ollama::Runners::Discovery
       .derive_physical_id(instance_cfg: instance_config)
   end
 
-  def build_callable(instance_config:)
+  def build_callable(instance_config:, **)
     provider = RecordingOllamaProvider.new
     callable = Legion::Extensions::Llm::Ollama::Helpers::Callable.new(
       instance_cfg: instance_config, logger: @logger, provider: provider
@@ -181,6 +179,33 @@ class OllamaSsotHarness
     ]
   end
 
+  def claim_test_instance(instance_config:, publisher:, **)
+    instance_id = instance_id(instance_config: instance_config)
+    physical_id = physical_id(instance_config: instance_config)
+    key = Legion::Extensions::Llm::Inventory::Identity::InstanceKey.new(
+      provider_family: provider_family, instance_id: instance_id, physical_id: physical_id
+    )
+    callable = build_callable(instance_config: instance_config)
+    coordinator = Legion::Extensions::Llm::Inventory::ProbeCoordinator.new(instance_key: key, enqueue: ->(**) { true })
+    token = publisher.claim_instance(instance_id: instance_id, physical_id: physical_id,
+                                     callable: callable, probe_request_handle: coordinator)
+    { publisher: publisher, key: key, callable: callable, token: token }
+  end
+
+  def publish_test_instance(instance_config:, tier: :local,
+                            publisher: Legion::Extensions::Llm::Inventory::Publisher.new(provider_family: :ollama), **)
+    context = claim_test_instance(instance_config: instance_config, publisher: publisher)
+    key = context[:key]
+    probe = publisher.readiness_probe_started(instance_id: key.instance_id, physical_id: key.physical_id,
+                                              publisher_token: context[:token])
+    drafts = build_offering_drafts(instance_config: instance_config, tier: tier)
+    publisher.activate_instance_snapshot(
+      instance_id: key.instance_id, physical_id: key.physical_id, publisher_token: context[:token],
+      offerings: drafts, sequence: 0, probe_token: probe
+    )
+    context.merge(drafts: drafts)
+  end
+
   def safe_readiness(instance_config:, **)
     Legion::Extensions::Llm::Inventory::ReadinessResult.new(
       ready: true,
@@ -189,11 +214,11 @@ class OllamaSsotHarness
     )
   end
 
-  def inference_call_count(callable:)
+  def inference_call_count(callable:, **)
     @provider_by_callable[callable]&.call_count || 0
   end
 
-  def normalize_dispatch_error(error:)
+  def normalize_dispatch_error(error:, **)
     # The synthetic service-gone signal is the contract-test stand-in for the
     # one outcome that performs the global unavailable transition. Every real
     # error shape (Llm::*Error from the ErrorMiddleware, raw Faraday transport
@@ -214,7 +239,7 @@ class OllamaSsotHarness
 
   # Returns a Faraday::ServerError whose response is a Faraday::Env — the
   # shape a real Faraday 2.x error carries.
-  def faraday_server_error(status:, body:)
+  def faraday_server_error(status:, body:, **)
     env = Faraday::Env.new
     env.status = status
     env.reason_phrase = 'Service Unavailable'
@@ -222,7 +247,7 @@ class OllamaSsotHarness
     Faraday::ServerError.new(env)
   end
 
-  def faraday_client_error(status:, body:)
+  def faraday_client_error(status:, body:, **)
     env = Faraday::Env.new
     env.status = status
     env.response_body = body
@@ -314,29 +339,8 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
   # ─── Two servers with same model = separate lanes ───────────────────────────
 
   describe 'two Ollama servers serving the same model' do
-    def bring_up_instance(config, tier: :local)
-      publisher = Legion::Extensions::Llm::Inventory::Publisher.new(provider_family: :ollama)
-      instance_id = ssot_harness.instance_id(instance_config: config)
-      physical_id = ssot_harness.physical_id(instance_config: config)
-      key = Legion::Extensions::Llm::Inventory::Identity::InstanceKey.new(
-        provider_family: :ollama, instance_id: instance_id, physical_id: physical_id
-      )
-      callable = ssot_harness.build_callable(instance_config: config)
-      coordinator = Legion::Extensions::Llm::Inventory::ProbeCoordinator.new(
-        instance_key: key, enqueue: ->(**) { true }
-      )
-
-      token = publisher.claim_instance(instance_id: instance_id, physical_id: physical_id, callable: callable,
-                                       probe_request_handle: coordinator)
-      probe = publisher.readiness_probe_started(instance_id: instance_id, physical_id: physical_id,
-                                                publisher_token: token)
-      drafts = ssot_harness.build_offering_drafts(instance_config: config, callable: callable, tier: tier)
-      publisher.activate_instance_snapshot(
-        instance_id: instance_id, physical_id: physical_id, publisher_token: token, offerings: drafts,
-        sequence: 0, probe_token: probe
-      )
-
-      { publisher: publisher, key: key, callable: callable, token: token, drafts: drafts }
+    def bring_up_instance(config, tier: :local, **)
+      ssot_harness.publish_test_instance(instance_config: config, tier: tier)
     end
 
     it 'creates separate lanes for the same model on different instances' do
@@ -372,29 +376,8 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
   # ─── Tier change does NOT change lane/offering identity ─────────────────────
 
   describe 'tier change and identity preservation' do
-    def bring_up_with_tier(config, tier:)
-      publisher = Legion::Extensions::Llm::Inventory::Publisher.new(provider_family: :ollama)
-      instance_id = ssot_harness.instance_id(instance_config: config)
-      physical_id = ssot_harness.physical_id(instance_config: config)
-      key = Legion::Extensions::Llm::Inventory::Identity::InstanceKey.new(
-        provider_family: :ollama, instance_id: instance_id, physical_id: physical_id
-      )
-      callable = ssot_harness.build_callable(instance_config: config)
-      coordinator = Legion::Extensions::Llm::Inventory::ProbeCoordinator.new(
-        instance_key: key, enqueue: ->(**) { true }
-      )
-
-      token = publisher.claim_instance(instance_id: instance_id, physical_id: physical_id, callable: callable,
-                                       probe_request_handle: coordinator)
-      probe = publisher.readiness_probe_started(instance_id: instance_id, physical_id: physical_id,
-                                                publisher_token: token)
-      drafts = ssot_harness.build_offering_drafts(instance_config: config, callable: callable, tier: tier)
-      publisher.activate_instance_snapshot(
-        instance_id: instance_id, physical_id: physical_id, publisher_token: token, offerings: drafts,
-        sequence: 0, probe_token: probe
-      )
-
-      { publisher: publisher, key: key, callable: callable, token: token }
+    def bring_up_with_tier(config, tier:, **)
+      ssot_harness.publish_test_instance(instance_config: config, tier: tier)
     end
 
     it 'recomposes the lane id deterministically when tier changes from local to frontier' do
@@ -586,16 +569,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
     end
 
     def activate_instance
-      token = publisher.claim_instance(instance_id: key.instance_id, physical_id: key.physical_id, callable: callable,
-                                       probe_request_handle: build_coordinator)
-      probe = publisher.readiness_probe_started(instance_id: key.instance_id, physical_id: key.physical_id,
-                                                publisher_token: token)
-      drafts = ssot_harness.build_offering_drafts(instance_config: config, callable: callable, tier: :local)
-      publisher.activate_instance_snapshot(
-        instance_id: key.instance_id, physical_id: key.physical_id, publisher_token: token,
-        offerings: drafts, sequence: 0, probe_token: probe
-      )
-      token
+      ssot_harness.publish_test_instance(instance_config: config, publisher: publisher)[:token]
     end
 
     it 'rejects a stale probe started before a newer failure' do
@@ -636,28 +610,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
 
   describe 'instance-unavailable isolation' do
     def bring_up(config)
-      publisher = Legion::Extensions::Llm::Inventory::Publisher.new(provider_family: :ollama)
-      instance_id = ssot_harness.instance_id(instance_config: config)
-      physical_id = ssot_harness.physical_id(instance_config: config)
-      key = Legion::Extensions::Llm::Inventory::Identity::InstanceKey.new(
-        provider_family: :ollama, instance_id: instance_id, physical_id: physical_id
-      )
-      callable = ssot_harness.build_callable(instance_config: config)
-      coordinator = Legion::Extensions::Llm::Inventory::ProbeCoordinator.new(
-        instance_key: key, enqueue: ->(**) { true }
-      )
-
-      token = publisher.claim_instance(instance_id: instance_id, physical_id: physical_id, callable: callable,
-                                       probe_request_handle: coordinator)
-      probe = publisher.readiness_probe_started(instance_id: instance_id, physical_id: physical_id,
-                                                publisher_token: token)
-      drafts = ssot_harness.build_offering_drafts(instance_config: config, callable: callable, tier: :local)
-      publisher.activate_instance_snapshot(
-        instance_id: instance_id, physical_id: physical_id, publisher_token: token, offerings: drafts,
-        sequence: 0, probe_token: probe
-      )
-
-      { publisher: publisher, key: key, callable: callable, token: token }
+      ssot_harness.publish_test_instance(instance_config: config)
     end
 
     it 'marks only one instance unavailable without affecting the other' do
@@ -739,16 +692,16 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
     end
 
     it 'classifies the Llm error shape raised by the ErrorMiddleware (D17)' do
-      llm = Legion::Extensions::Llm
-      expect(classify_llm_error(llm_error(llm::ServiceUnavailableError, 503, 'x'))).to eq(:provider_error)
-      expect(classify_llm_error(llm_error(llm::OverloadedError, 529, 'x'))).to eq(:overloaded)
-      expect(classify_llm_error(llm_error(llm::RateLimitError, 429, 'x'))).to eq(:rate_limited)
-      expect(classify_llm_error(llm_error(llm::UnauthorizedError, 401, 'x'))).to eq(:authentication)
-      expect(classify_llm_error(llm_error(llm::ForbiddenError, 403, 'x'))).to eq(:authorization)
-      expect(classify_llm_error(llm_error(llm::BadRequestError, 400, 'x'))).to eq(:invalid_request)
-      expect(classify_llm_error(llm_error(llm::ContextLengthExceededError, 400, 'too many tokens')))
+      expect(classify_llm_error(llm_error(Legion::Extensions::Llm::ServiceUnavailableError, 503,
+                                          'x'))).to eq(:provider_error)
+      expect(classify_llm_error(llm_error(Legion::Extensions::Llm::OverloadedError, 529, 'x'))).to eq(:overloaded)
+      expect(classify_llm_error(llm_error(Legion::Extensions::Llm::RateLimitError, 429, 'x'))).to eq(:rate_limited)
+      expect(classify_llm_error(llm_error(Legion::Extensions::Llm::UnauthorizedError, 401, 'x'))).to eq(:authentication)
+      expect(classify_llm_error(llm_error(Legion::Extensions::Llm::ForbiddenError, 403, 'x'))).to eq(:authorization)
+      expect(classify_llm_error(llm_error(Legion::Extensions::Llm::BadRequestError, 400, 'x'))).to eq(:invalid_request)
+      expect(classify_llm_error(llm_error(Legion::Extensions::Llm::ContextLengthExceededError, 400, 'too many tokens')))
         .to eq(:context_rejected)
-      expect(classify_llm_error(llm::ModelNotFoundError.new('nope'))).to eq(:model_missing)
+      expect(classify_llm_error(Legion::Extensions::Llm::ModelNotFoundError.new('nope'))).to eq(:model_missing)
     end
 
     it 'classifies a 5xx model-warmup body (real Faraday::Env) as model_not_ready' do
@@ -1042,44 +995,41 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
   # boundaries all execute (the documented matrix blind spot, closed at the
   # kit level: provider-side examples must traverse render/parse).
   describe '0.8.0 boundary conformance (kit B1/B2)' do
-    def build_real_callable
-      stream_lines = [
-        Legion::JSON.dump('message' => { 'role' => 'assistant', 'content' => 'streamed' }, 'model' => 'qwen3:8b'),
-        Legion::JSON.dump(
-          'message' => { 'role' => 'assistant', 'content' => '' }, 'model' => 'qwen3:8b',
-          'done' => true, 'done_reason' => 'stop', 'prompt_eval_count' => 5, 'eval_count' => 3
-        )
-      ].map { |line| "#{line}\n" }
+    def conformance_stream_lines
+      [
+        { message: { role: 'assistant', content: 'streamed' }, model: 'qwen3:8b' },
+        { message: { role: 'assistant', content: '' }, model: 'qwen3:8b', done: true,
+          done_reason: 'stop', prompt_eval_count: 5, eval_count: 3 }
+      ].map { |frame| "#{Legion::JSON.dump(frame)}\n" }
+    end
+
+    def deliver_conformance_stream(request:, lines:, **)
+      env = Faraday::Env.new
+      env.status = 200
+      lines.each { |line| request.options.on_data.call(line, line.bytesize, env) }
+    end
+
+    def conformance_connection
+      lines = conformance_stream_lines
+      deliver = method(:deliver_conformance_stream)
+      body = { 'model' => 'qwen3:8b', 'message' => { 'role' => 'assistant', 'content' => 'ok' },
+               'done' => true, 'done_reason' => 'stop', 'prompt_eval_count' => 2, 'eval_count' => 1 }
       connection = Object.new
       connection.define_singleton_method(:post) do |_path, payload, &request_block|
-        if payload[:stream]
-          req = Struct.new(:headers, :options).new({}, Struct.new(:on_data).new(nil))
-          request_block&.call(req)
-          env = Faraday::Env.new
-          env.status = 200
-          stream_lines.each { |line| req.options.on_data.call(line, line.bytesize, env) }
-          Struct.new(:body).new('')
-        else
-          request_block&.call(Struct.new(:headers).new({}))
-          Struct.new(:body).new(
-            {
-              'model' => 'qwen3:8b',
-              'message' => { 'role' => 'assistant', 'content' => 'ok' },
-              'done' => true,
-              'done_reason' => 'stop',
-              'prompt_eval_count' => 2,
-              'eval_count' => 1
-            }
-          )
-        end
+        request = Struct.new(:headers, :options).new({}, Struct.new(:on_data).new(nil))
+        request_block&.call(request)
+        deliver.call(request: request, lines: lines) if payload[:stream]
+        Struct.new(:body).new(payload[:stream] ? '' : body)
       end
       connection.define_singleton_method(:close) { true }
+      connection
+    end
+
+    def build_real_callable
       provider = Legion::Extensions::Llm::Ollama::Provider.new(base_url: 'http://127.0.0.1:11435')
-      provider.instance_variable_set(:@connection, connection)
+      provider.instance_variable_set(:@connection, conformance_connection)
       Legion::Extensions::Llm::Ollama::Helpers::Callable.new(
-        instance_cfg: { base_url: 'http://127.0.0.1:11435' },
-        logger: Logger.new(File::NULL),
-        provider: provider
+        instance_cfg: { base_url: 'http://127.0.0.1:11435' }, logger: Logger.new(File::NULL), provider: provider
       )
     end
 

@@ -21,7 +21,8 @@ Load the extension with `require 'legion/extensions/llm/ollama'`.
 | `show_model`, `fetch_model_detail` | `POST /api/show` | Native details or normalized context/capability details |
 | `pull_model` | `POST /api/pull` | Native pull response |
 
-Chat accepts Canonical messages and sampling parameters. Structured output accepts
+Chat accepts Canonical messages and `Canonical::Params` sampling controls; noncanonical sampling hashes fail before HTTP submission.
+Single canonical images and image arrays retain the admitted base64 data in native image fields. Structured output accepts
 a raw schema or the canonical `json_schema` envelope; both rendering paths send
 the raw JSON Schema in Ollama's `format` field. `json_object` maps to `"json"` and
 `text` omits the field. Tools and thinking use the shared Canonical contracts.
@@ -50,7 +51,7 @@ response accumulation, usage, one terminal done chunk, and typed failures.
 Assistant tool-call history and named results are preserved on subsequent turns.
 All tool calls in a native frame remain distinct, including repeated function
 names; a final frame is consumed even without a trailing newline. Malformed JSON
-lines are reported through native exception handling. Native error frames raise
+lines raise through native exception handling instead of producing partial success. Native error frames raise
 through the shared provider failure path and emit an error chunk without a
 successful terminal chunk.
 
@@ -86,7 +87,14 @@ extensions:
 
 `Actor::Discovery` inherits the shared discovery lifecycle.
 `Runners::Discovery` reads `/api/tags` and enriches models through `/api/show`.
-It publishes per-model operation and capability evidence to the shared registry.
+Its non-runner discovery helper publishes per-model operation and capability
+evidence through the existing shared registry lifecycle. Malformed catalogs keep
+the last snapshot; an explicit empty models array removes the published lanes.
+Native completion and embedding facts are independent of the model alias and
+can publish both operations. The existing name fallback applies only when no
+native capability list is present. Explicitly empty or malformed lists remain
+unknown and publish no eligible operation.
+
 Structured output requires successful model detail explicitly declaring completion
 capability. Embedding-only detail declares it unsupported regardless of the model
 name; otherwise, failed or uninformative detail leaves it unknown. A later refresh
@@ -97,14 +105,18 @@ Offering reads use the activated registry snapshot without a live request.
 Fleet execution uses `Actor::FleetWorker`, `Runners::FleetWorker` and the shared
 responder with its existing policy, identity and exact-selection validation.
 Enable `fleet.respond_to_requests` only for the intended configured instance.
-Ordinary applications can use this provider without GAIA or agentic extensions.
+Discovery remains local. Generated meta subscriptions and MCP projection of raw
+fleet envelopes are disabled; the literal authenticated fleet callback remains
+available only through its existing explicit instance opt-in. Ordinary applications
+can use this provider without GAIA or agentic extensions.
 
 ## Source layout
 
 - `provider.rb`: Ollama endpoints, rendering and NDJSON callback.
 - `translator.rb`: Canonical request, response and chunk translation.
 - `helpers/callable.rb`: registry callable dispatch and outcome classification.
-- `runners/discovery.rb`: Ollama catalog and evidence extraction.
+- `helpers/discovery.rb`: Ollama catalog and evidence extraction.
+- `runners/discovery.rb`: local native lifecycle integration, with inherited hooks.
 - `actors/discovery.rb`: shared discovery actor specialization.
 - `actors/fleet_worker.rb` and `runners/fleet_worker.rb`: native fleet execution.
 

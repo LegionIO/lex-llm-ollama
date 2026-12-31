@@ -31,7 +31,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
   end
 
   def completion_response(content:, model: 'qwen3:latest', thinking: nil, tokens: [10, 5],
-                          done: nil, tool_calls: nil)
+                          done: nil, tool_calls: nil, **)
     message = { 'role' => 'assistant', 'content' => content }
     message['thinking'] = thinking if thinking
     message['tool_calls'] = tool_calls if tool_calls
@@ -121,10 +121,14 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
       end
     end
 
-    it 'skips blank lines and malformed JSON lines without raising' do
-      buf = "\n\nnot json\n#{ndjson('message' => { 'content' => 'valid' })}"
-      expect { drain(buf, accumulator, block) }.not_to raise_error
+    it 'skips blank lines without dropping valid native data' do
+      buf = "\n\n#{ndjson('message' => { 'content' => 'valid' })}"
+      drain(buf, accumulator, block)
       expect(emitted.map(&:delta)).to eq(['valid'])
+    end
+
+    it 'raises the existing parse error instead of hiding a malformed complete frame' do
+      expect { drain(+"not json\n", accumulator, block) }.to raise_error(Legion::JSON::ParseError)
     end
   end
 
@@ -132,7 +136,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
   # Streaming contract — stream_response (05 O5, 08 R2)
   # -----------------------------------------------------------------------
   describe '#stream_response' do
-    def fake_streaming_connection(lines, status: 200)
+    def fake_streaming_connection(lines, status: 200, **)
       connection = Object.new
       connection.define_singleton_method(:post) do |_path, _payload, &request_block|
         req = Struct.new(:headers, :options).new({}, Struct.new(:on_data).new(nil))
@@ -140,7 +144,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
         env = Faraday::Env.new
         env.status = status
         lines.each { |line| req.options.on_data.call(line, line.bytesize, env) }
-        Struct.new(:body).new('')
+        nil
       end
       connection
     end
@@ -148,7 +152,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
     # Drives the PUBLIC funnel (stream_chat -> complete -> render_payload ->
     # stream_response) so the whole production path executes; the fake
     # connection replaces only the HTTP boundary.
-    def run_stream(lines, status: 200)
+    def run_stream(lines, status: 200, **)
       provider.instance_variable_set(:@connection, fake_streaming_connection(lines, status: status))
       chunks = []
       messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
@@ -244,6 +248,31 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
       expect(response.usage.output_tokens).to eq(4)
       expect(chunks.count(&:done?)).to eq(1)
       expect(chunks.last).to be_done
+    end
+
+    it 'does not emit a second terminal signal when the done callback itself raises' do
+      provider.instance_variable_set(:@connection, fake_streaming_connection([ndjson(done: true, done_reason: 'stop')]))
+      chunks = []
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+      expect do
+        provider.stream_chat(messages, model: 'example') do |chunk|
+          chunks << chunk
+          raise 'terminal callback failed' if chunk.done?
+        end
+      end.to raise_error(RuntimeError, 'terminal callback failed')
+      expect(chunks.count(&:done?)).to eq(1)
+      expect(chunks).not_to include(be_error)
+    end
+
+    it 'ends malformed-frame failure with an error chunk and raise, never successful done' do
+      provider.instance_variable_set(:@connection, fake_streaming_connection(["not json\n"]))
+      chunks = []
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+      expect do
+        provider.stream_chat(messages, model: 'example') { |chunk| chunks << chunk }
+      end.to raise_error(Legion::JSON::ParseError)
+      expect(chunks.count(&:error?)).to eq(1)
+      expect(chunks).not_to include(be_done)
     end
 
     [true, false].each do |newline|
@@ -377,6 +406,9 @@ final answer')
       payload = render([message])
       expect(payload[:messages].first[:content]).to eq('hi')
       expect(payload[:messages].first[:images]).to eq(['aGk='])
+
+      single = Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: image)
+      expect(render([single])[:messages].first).to eq(role: 'user', content: '', images: ['aGk='])
     end
 
     it 'renders tool-role messages with their tool_call_id' do

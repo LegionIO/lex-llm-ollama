@@ -27,6 +27,12 @@ module Legion
 
           FALLBACK_STOP_REASON = :end_turn
 
+          # The two native detail readers share one dialect context-field mapping.
+          def self.context_value_from_model_info(model_info:, **)
+            info = model_info.transform_keys(&:to_sym)
+            info[:num_ctx] || info.find { |key, _| key.to_s.end_with?('.context_length') }&.last
+          end
+
           # G18 parameter mapping: canonical params -> Ollama options keys.
           PARAM_OPTIONS_KEYS = {
             max_tokens: :num_predict,
@@ -44,72 +50,61 @@ module Legion
             seed frequency_penalty presence_penalty
           ].freeze
 
-          def initialize(config: nil)
+          def initialize(config: nil, **)
             @config = config
           end
 
           # Render a canonical request into Ollama /api/chat wire payload.
           def render_request(request)
-            model = request.metadata&.dig(:model)
-            messages = format_messages(request)
-            payload = {
-              model: model,
-              messages: messages,
-              stream: request.stream
-            }
+            unless request.is_a?(Legion::Extensions::Llm::Canonical::Request)
+              raise ArgumentError, 'ollama translator requires Canonical::Request'
+            end
 
-            payload[:tools] = format_tools(request.tools) unless request.tools.to_h.empty?
+            payload = request_payload(request: request)
+            log.debug do
+              "[llm][ollama-translator] action=render_request stream=#{request.stream} " \
+                "message_count=#{request.messages.size}"
+            end
+            payload
+          end
+
+          def request_payload(request:, **)
+            payload = { model: request.metadata&.dig(:model), messages: format_messages(request),
+                        stream: request.stream }
+            payload[:tools] = format_tools(request.tools) unless request.tools.empty?
             apply_options(payload, request.params)
             apply_thinking_config(payload, request)
             payload[:format] = response_format_for(params: request.params)
-
-            log.debug do
-              "[llm][ollama-translator] action=render_request model=#{model} stream=#{request.stream} " \
-                "message_count=#{messages.size} tools=#{request.tools&.size || 0}"
-            end
-
             payload.compact
           end
 
           # Parse an Ollama /api/chat completion response into a Legion::Extensions::Llm::Canonical::Response.
           def parse_response(wire)
             return canonical_error_response(wire) unless wire.is_a?(Hash)
-            return Legion::Extensions::Llm::Canonical::Response.from_hash(wire) if canonical_response?(wire)
 
-            message = wire[:message] || wire['message'] || {}
-            content = message[:content] || message['content'] || ''
-            tool_calls_raw = message[:tool_calls] || message['tool_calls']
-            model = wire[:model] || wire['model']
-            done_reason = wire[:done_reason] || wire['done_reason']
-            done = wire[:done] || wire['done']
+            data = wire.transform_keys(&:to_sym)
+            return canonical_error_response(data) if data.key?(:error)
+            return Legion::Extensions::Llm::Canonical::Response.from_hash(data) if canonical_response?(data)
 
-            extraction = Legion::Extensions::Llm::Responses::ThinkingExtractor.extract(
-              content,
-              metadata: thinking_metadata(message)
-            )
-
-            text = extraction.content || ''
-            thinking = build_canonical_thinking(extraction)
-            tool_calls = parse_tool_calls(tool_calls_raw)
-            stop_reason = map_stop_reason(done_reason, done)
-
-            usage = Legion::Extensions::Llm::Canonical::Usage.build(
-              input_tokens: wire[:prompt_eval_count] || wire['prompt_eval_count'],
-              output_tokens: wire[:eval_count] || wire['eval_count']
-            )
-
-            Legion::Extensions::Llm::Canonical::Response.build(
-              text: text.to_s,
-              thinking: thinking,
-              tool_calls: tool_calls,
-              usage: usage,
-              stop_reason: stop_reason,
-              model: model,
-              metadata: {}
-            )
+            response_from_native(data: data)
           rescue StandardError => e
             handle_exception(e, level: :error, handled: false, operation: 'ollama.translator.parse_response')
             raise
+          end
+
+          def response_from_native(data:, **)
+            message = (data[:message] || {}).transform_keys(&:to_sym)
+            extraction = Legion::Extensions::Llm::Responses::ThinkingExtractor.extract(
+              message[:content] || '', metadata: thinking_metadata(message)
+            )
+            Legion::Extensions::Llm::Canonical::Response.build(
+              text: extraction.content.to_s,
+              thinking: build_canonical_thinking(extraction),
+              tool_calls: parse_tool_calls(message[:tool_calls]),
+              usage: build_chunk_usage(data),
+              stop_reason: map_stop_reason(data[:done_reason], data[:done]),
+              model: data[:model], metadata: {}
+            )
           end
 
           # Parse one native frame into canonical chunks, or nil when it carries no delta.
@@ -147,7 +142,10 @@ module Legion
           # (03 O03a): render_request and the provider's render_payload seam
           # both run through this — no second key table in the gem.
           def options_for(params)
-            return {} unless params.is_a?(Legion::Extensions::Llm::Canonical::Params)
+            return {} if params.nil?
+            unless params.is_a?(Legion::Extensions::Llm::Canonical::Params)
+              raise ArgumentError, 'ollama params must be Canonical::Params'
+            end
 
             options = {}
             SUPPORTED_PARAMS.each do |param_key|
@@ -173,10 +171,18 @@ module Legion
             format = format.to_h if format && !format.is_a?(Hash) && format.respond_to?(:to_h)
             return format unless format.is_a?(Hash)
 
-            type = format[:type] || format['type']
-            return 'json' if type.to_s == 'json_object'
-            return nil if type.to_s == 'text'
+            hash_response_format(format: format)
+          end
 
+          def hash_response_format(format:, **)
+            case (format[:type] || format['type']).to_s
+            when 'json_object' then 'json'
+            when 'text' then nil
+            else schema_envelope(format: format)
+            end
+          end
+
+          def schema_envelope(format:, **)
             envelope = format[:json_schema] || format['json_schema'] || format
             return envelope unless envelope.is_a?(Hash)
 
@@ -190,8 +196,6 @@ module Legion
               { id: call.id, function: { name: call.name, arguments: call.arguments } }.compact
             end
           end
-
-          private
 
           attr_reader :config
 
@@ -214,18 +218,18 @@ module Legion
           end
 
           def format_message(msg)
-            role = msg.role.to_s
-            content = format_message_content(msg)
-            result = { role: role, content: content }
+            { role: msg.role.to_s, content: format_message_content(msg) }.merge(message_fields(message: msg))
+          end
 
-            images = extract_images(msg.content)
-            result[:images] = images unless images.empty?
-
-            result[:tool_call_id] = msg.tool_call_id if msg.tool_call_id
-            result[:tool_name] = msg.name if msg.role.to_sym == :tool && msg.name
-            tool_calls = tool_calls_for(tool_calls: msg.tool_calls)
-            result[:tool_calls] = tool_calls unless tool_calls.empty?
-            result.compact
+          def message_fields(message:, **)
+            images = extract_images(message.content)
+            calls = tool_calls_for(tool_calls: message.tool_calls)
+            {
+              images: images.empty? ? nil : images,
+              tool_call_id: message.tool_call_id,
+              tool_name: (message.name if message.role.to_sym == :tool),
+              tool_calls: calls.empty? ? nil : calls
+            }.compact
           end
 
           def format_message_content(msg)
@@ -236,6 +240,8 @@ module Legion
             when Array
               extract_text_from_blocks(content)
             when Legion::Extensions::Llm::Canonical::ContentBlock
+              return '' if content.type == :image
+
               content.text? ? content.text.to_s : content.to_s
             else
               content.to_s
@@ -259,19 +265,16 @@ module Legion
 
           def format_content_block_text(block)
             case block.type
-            when :text, :thinking
+            when :text, :thinking, :tool_result
               block.text.to_s
             when :tool_use
               Legion::JSON.dump({ name: block.name, arguments: block.input || {} })
-            when :tool_result
-              block.text.to_s
             end
           end
 
           def extract_images(content)
-            return [] unless content.is_a?(Array)
-
-            content.filter_map do |block|
+            blocks = content.is_a?(Array) ? content : [content]
+            blocks.filter_map do |block|
               next unless block.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock) && block.type == :image
 
               block.data
@@ -281,29 +284,15 @@ module Legion
           # -- Tool formatting --
 
           def format_tools(tools)
-            return nil if tools.to_h.empty?
+            return nil if tools.empty?
 
-            tools.to_h.values.map do |tool|
-              tool_hash = if tool.is_a?(Legion::Extensions::Llm::Canonical::ToolDefinition)
-                            { name: tool.name, description: tool.description, parameters: tool.parameters }
-                          elsif tool.is_a?(Hash)
-                            tool.transform_keys(&:to_sym)
-                          else
-                            tool
-                          end
-
-              name = tool_hash[:name] || tool_hash['name']
-              description = (tool_hash[:description] || tool_hash['description'] || '').to_s
-              raw_params = tool_hash[:parameters] || tool_hash[:input_schema]
-              raw_params = raw_params.to_h if raw_params.respond_to?(:to_h) && !raw_params.is_a?(Hash)
-              parameters = Legion::Extensions::Llm::Canonical::ToolDefinition.normalize_parameters(raw_params)
-
+            tools.values.map do |tool|
               {
                 type: 'function',
                 function: {
-                  name: name.to_s,
-                  description: description,
-                  parameters: parameters
+                  name: Legion::Extensions::Llm::Canonical::ToolSchema.tool_name(tool),
+                  description: Legion::Extensions::Llm::Canonical::ToolSchema.tool_description(tool),
+                  parameters: Legion::Extensions::Llm::Canonical::ToolSchema.extract(tool)
                 }
               }
             end
@@ -329,26 +318,21 @@ module Legion
           # -- Response parsing --
 
           def canonical_response?(wire)
-            wire.key?(:text) || wire.key?('text') || wire.key?(:stop_reason) || wire.key?('stop_reason')
+            wire.key?(:text) || wire.key?(:stop_reason)
           end
 
           def canonical_error_response(wire)
-            body = wire.is_a?(Hash) ? wire : {}
-            error_info = body['error'] || body[:error] ||
-                         { type: 'parse_error', message: 'Failed to parse response' }
-
+            body = wire.is_a?(Hash) ? wire.transform_keys(&:to_sym) : {}
+            error_info = body[:error] || { type: 'parse_error', message: 'Failed to parse response' }
             Legion::Extensions::Llm::Canonical::Response.build(
-              text: '',
-              tool_calls: [],
-              usage: Legion::Extensions::Llm::Canonical::Usage.from_hash(body['usage'] || body[:usage] || {}),
-              stop_reason: :error,
-              model: body['model'] || body[:model],
-              metadata: { error: error_info }
+              text: '', tool_calls: [],
+              usage: Legion::Extensions::Llm::Canonical::Usage.from_hash(body[:usage] || {}),
+              stop_reason: :error, model: body[:model], metadata: { error: error_info }
             )
           end
 
           def thinking_metadata(message)
-            thinking = message[:thinking] || message['thinking']
+            thinking = message[:thinking]
             return {} unless thinking
 
             { thinking: thinking }
@@ -362,24 +346,18 @@ module Legion
           end
 
           def parse_tool_calls(tool_calls_raw)
-            return [] unless tool_calls_raw.is_a?(Array) && !tool_calls_raw.empty?
+            return [] unless tool_calls_raw.is_a?(Array)
 
-            tool_calls_raw.map do |call|
-              call = call.transform_keys(&:to_sym) if call.is_a?(Hash)
-              function = call[:function] || call['function'] || {}
-              function = function.transform_keys(&:to_sym) if function.is_a?(Hash)
+            tool_calls_raw.map { |call| parse_tool_call(raw: call) }
+          end
 
-              name = function[:name] || function['name']
-              id = call[:id] || call['id']
-              args = parse_tool_arguments(function[:arguments] || function['arguments'])
-
-              Legion::Extensions::Llm::Canonical::ToolCall.build(
-                id: id&.to_s,
-                name: name.to_s,
-                arguments: args,
-                source: :client
-              )
-            end
+          def parse_tool_call(raw:, **)
+            call = raw.transform_keys(&:to_sym)
+            function = (call[:function] || {}).transform_keys(&:to_sym)
+            Legion::Extensions::Llm::Canonical::ToolCall.build(
+              id: call[:id]&.to_s, name: function[:name].to_s,
+              arguments: parse_tool_arguments(function[:arguments]), source: :client
+            )
           end
 
           # Tool arguments (10 U2): a structured wire object passes through as
@@ -404,55 +382,53 @@ module Legion
           def normalize_chunk_input(raw)
             return nil if raw.is_a?(String) && raw.strip.empty?
 
-            raw.is_a?(Hash) ? raw : parse_json_safely(raw)
+            data = raw.is_a?(Hash) ? raw : parse_json_safely(raw)
+            data&.transform_keys(&:to_sym)
           end
 
           def handle_canonical_chunk(data)
-            normalized = data.is_a?(Hash) && data.keys.first.is_a?(Symbol) ? data : data.transform_keys(&:to_sym)
-            Legion::Extensions::Llm::Canonical::Chunk.from_hash(normalized)
+            Legion::Extensions::Llm::Canonical::Chunk.from_hash(data)
           end
 
           def parse_ollama_chunk(data)
-            message = data[:message] || data['message'] || {}
-            done = data[:done] || data['done']
-            done_reason = data[:done_reason] || data['done_reason']
-            request_id = data[:request_id] || data['request_id'] || data[:id] || data['id']
-
-            chunk_stop_reason = done_reason ? map_stop_reason(done_reason, done) : nil
-            chunk_usage = done ? build_chunk_usage(data) : nil
-
-            chunks = []
-            thinking_content = message[:thinking] || message['thinking']
-            unless thinking_content.to_s.empty?
-              chunks << Legion::Extensions::Llm::Canonical::Chunk.thinking_delta(
-                delta: thinking_content.to_s, request_id: request_id,
-                stop_reason: chunk_stop_reason, usage: chunk_usage
-              )
-            end
-
-            content = message[:content] || message['content']
-            unless content.to_s.empty?
-              chunks << Legion::Extensions::Llm::Canonical::Chunk.text_delta(
-                delta: content.to_s, request_id: request_id,
-                stop_reason: chunk_stop_reason, usage: chunk_usage
-              )
-            end
-
-            Array(message[:tool_calls] || message['tool_calls']).each do |call|
-              chunks << build_tool_call_chunk(call, request_id, stop_reason: chunk_stop_reason, usage: chunk_usage)
-            end
-            return build_done_chunk(data, done_reason, request_id) if done && chunks.empty?
+            message = (data[:message] || {}).transform_keys(&:to_sym)
+            context = chunk_context(data: data)
+            chunks = message_delta_chunks(message: message, **context)
+            chunks.concat(tool_delta_chunks(calls: message[:tool_calls], **context))
+            return build_done_chunk(data, data[:done_reason], context[:request_id]) if data[:done] && chunks.empty?
             return nil if chunks.empty?
 
             chunks.one? ? chunks.first : chunks
           end
 
+          def chunk_context(data:, **)
+            {
+              request_id: data[:request_id] || data[:id],
+              stop_reason: (map_stop_reason(data[:done_reason], data[:done]) if data[:done_reason]),
+              usage: (build_chunk_usage(data) if data[:done])
+            }
+          end
+
+          def message_delta_chunks(message:, request_id:, stop_reason:, usage:, **)
+            { thinking: :thinking_delta, content: :text_delta }.filter_map do |field, constructor|
+              delta = message[field].to_s
+              next if delta.empty?
+
+              Legion::Extensions::Llm::Canonical::Chunk.public_send(
+                constructor, delta: delta, request_id: request_id, stop_reason: stop_reason, usage: usage
+              )
+            end
+          end
+
+          def tool_delta_chunks(calls:, request_id:, stop_reason:, usage:, **)
+            Array(calls).map do |call|
+              build_tool_call_chunk(call, request_id, stop_reason: stop_reason, usage: usage)
+            end
+          end
+
           def build_chunk_usage(data)
-            Legion::Extensions::Llm::Canonical::Usage.from_hash(
-              {
-                input_tokens: data[:prompt_eval_count] || data['prompt_eval_count'],
-                output_tokens: data[:eval_count] || data['eval_count']
-              }
+            Legion::Extensions::Llm::Canonical::Usage.build(
+              input_tokens: data[:prompt_eval_count], output_tokens: data[:eval_count]
             )
           end
 
@@ -468,24 +444,29 @@ module Legion
           # missing ids through the canonical owner so separate calls (including
           # repeated function names) remain separate in the shared accumulator.
           # Existing string fragments and provider-issued ids remain intact.
-          def build_tool_call_chunk(call, request_id, stop_reason: nil, usage: nil)
-            call = call.transform_keys(&:to_sym)
+          def build_tool_call_chunk(call, request_id, stop_reason: nil, usage: nil, **)
+            Legion::Extensions::Llm::Canonical::Chunk.tool_call_delta(
+              tool_call: tool_fragment(raw: call), request_id: request_id, stop_reason: stop_reason, usage: usage
+            )
+          end
+
+          def tool_fragment(raw:, **)
+            call = raw.transform_keys(&:to_sym)
             function = (call[:function] || {}).transform_keys(&:to_sym)
             arguments = function[:arguments]
-            id = call[:id]
-            if arguments.is_a?(::Hash)
-              id ||= Legion::Extensions::Llm::Canonical::ToolCall.build(name: function[:name].to_s,
-                                                                        arguments: arguments).id
-              arguments = Legion::JSON.dump(arguments)
-            end
+            {
+              id: tool_fragment_id(id: call[:id], name: function[:name], arguments: arguments),
+              name: function[:name],
+              arguments: arguments.is_a?(Hash) ? Legion::JSON.dump(arguments) : arguments.to_s,
+              index: call[:index] || function[:index]
+            }
+          end
 
-            Legion::Extensions::Llm::Canonical::Chunk.tool_call_delta(
-              tool_call: {
-                id: id, name: function[:name], arguments: arguments.to_s,
-                index: call[:index] || function[:index]
-              },
-              request_id: request_id, stop_reason: stop_reason, usage: usage
-            )
+          def tool_fragment_id(id:, name:, arguments:, **)
+            return id if id
+            return unless arguments.is_a?(Hash)
+
+            Legion::Extensions::Llm::Canonical::ToolCall.build(name: name.to_s, arguments: arguments).id
           end
 
           # -- JSON helpers --

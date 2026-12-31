@@ -3,6 +3,7 @@
 require 'legion/extensions/llm'
 require 'legion/extensions/llm/ollama/translator'
 require 'legion/logging/helper'
+require 'legion/settings/helper'
 
 module Legion
   module Extensions
@@ -11,6 +12,7 @@ module Legion
         # Ollama provider implementation for the Legion::Extensions::Llm base provider contract.
         class Provider < Legion::Extensions::Llm::Provider
           include Legion::Logging::Helper
+          include Legion::Settings::Helper
 
           class << self
             def slug = 'ollama'
@@ -18,7 +20,7 @@ module Legion
             def default_transport = :http
             def default_tier = :local
             def configuration_requirements = []
-            def capabilities = Capabilities
+            def capabilities = Legion::Extensions::Llm::Ollama::Provider::Capabilities
           end
 
           # Capability predicates for Ollama model offerings.
@@ -26,7 +28,7 @@ module Legion
           # Ollama model; evidence is derived per-model by the discovery
           # runner via /api/tags and /api/show. Unknown returns false here.
           module Capabilities
-            module_function
+            extend self
 
             def chat?(_model) = true
             def streaming?(_model) = true
@@ -35,16 +37,21 @@ module Legion
             def embedding?(_model) = false
           end
 
-          def settings
-            Legion::Extensions::Llm::Ollama.default_settings
-          end
+          # Native Settings::Helper hook: Provider is inside the llm/ollama gem.
+          def segments = %i[llm ollama]
 
           def translator
             @translator ||= Legion::Extensions::Llm::Ollama::Translator.new(config: config)
           end
 
           def api_base
-            resolve_base_url || normalize_url(settings[:instances][:default][:endpoint])
+            resolved = resolve_base_url
+            return resolved if resolved
+
+            # Standalone legacy construction may precede Host defaults merge.
+            # Read the canonical factory without adding a configured instance.
+            defaults = settings[:instances]&.[](:default) || Legion::Extensions::Llm::Ollama.default_settings[:instances][:default]
+            normalize_url(defaults[:endpoint])
           end
 
           def config_base_url
@@ -61,15 +68,15 @@ module Legion
           def version_url = '/api/version'
 
           def list_running_models(**)
-            log.debug { "ollama provider listing running models endpoint=#{api_base}#{running_models_url}" }
-            connection.get(running_models_url).body.fetch('models', [])
+            log.debug { "ollama provider listing running models path=#{running_models_url}" }
+            connection.get(running_models_url).body.transform_keys(&:to_sym).fetch(:models, [])
           rescue Faraday::Error, Legion::Extensions::Llm::Error, Legion::JSON::ParseError, Timeout::Error => e
             handle_exception(e, level: :error, handled: true, operation: 'ollama.list_running_models')
             []
           end
 
           def readiness(live: false, **)
-            log.debug { "ollama provider checking readiness live=#{live} endpoint=#{api_base}" }
+            log.debug { "ollama provider checking readiness live=#{live} path=#{version_url}" }
             super(live: live)
           end
 
@@ -91,7 +98,7 @@ module Legion
             nil
           end
 
-          def pull_model(model, stream: false)
+          def pull_model(model, stream: false, **)
             log.debug { "ollama provider pulling model=#{model} stream=#{stream}" }
             log.info { "pulling model #{model} stream=#{stream}" }
             connection.post(pull_url, { model: model, stream: stream }).body
@@ -100,7 +107,28 @@ module Legion
             raise
           end
 
-          private
+          # The native base still owns payload submission, retries and parsing.
+          def sync_response(connection, payload, additional_headers = {}, **)
+            log.unknown { "[ollama] action=inference_start operation=chat model=#{payload[:model]}" }
+            response = super(connection, payload, additional_headers)
+            log.unknown { "[ollama] action=inference_complete operation=chat stop_reason=#{response.stop_reason}" }
+            response
+          rescue StandardError => e
+            handle_exception(e, level: :error, handled: false, operation: 'ollama.chat')
+            raise
+          end
+
+          def embed(text:, model:, dimensions: nil, params: nil, headers: {}, **opts)
+            raise ArgumentError, 'submit_once is not supported' if opts.key?(:submit_once)
+
+            log.unknown { '[ollama] action=inference_start operation=embed' }
+            response = super(text: text, model: model, dimensions: dimensions, params: params, headers: headers)
+            log.unknown { '[ollama] action=inference_complete operation=embed' }
+            response
+          rescue StandardError => e
+            handle_exception(e, level: :error, handled: false, operation: 'ollama.embed')
+            raise
+          end
 
           def extract_context_window(raw)
             return nil unless raw.is_a?(Hash)
@@ -116,8 +144,7 @@ module Legion
           end
 
           def num_ctx_from_hash(model_info)
-            model_info['num_ctx'] || model_info[:num_ctx] ||
-              model_info.find { |k, _| k.to_s.end_with?('.context_length') }&.last
+            Legion::Extensions::Llm::Ollama::Translator.context_value_from_model_info(model_info: model_info)
           end
 
           def from_parameters_string(raw)
@@ -137,11 +164,11 @@ module Legion
           # messages centrally before this runs (08 F2); the provider-spelled
           # options keys (num_predict, ...) are the translator's edge mapping
           # (03 O03a, R4).
-          def render_payload(messages, tools:, model:, stream:, schema:, thinking:, params:, tool_prefs:)
-            model_id = model.respond_to?(:id) ? model.id : model
+          def render_payload(messages, tools:, model:, stream:, schema:, thinking:, params:, tool_prefs:, **)
+            model_id = Legion::Extensions::Llm::Provider.model_identity(model)
             log.debug do
               "ollama provider rendering chat payload model=#{model_id} message_count=#{messages.size} " \
-                "stream=#{stream} tools=#{tools.size} schema=#{!schema.nil?} thinking=#{thinking ? true : false}"
+                "stream=#{stream} tools=#{tools.size}"
             end
 
             {
@@ -168,30 +195,43 @@ module Legion
           # (or an error chunk before the raise), return the accumulated
           # Legion::Extensions::Llm::Canonical::Response (05 O5, 08 R2). Chunk assembly is the shared
           # StreamAccumulator (10 U1), not a per-gem join.
-          def stream_response(connection, payload, additional_headers = {}, model: nil, &block)
-            accumulator = Legion::Extensions::Llm::StreamAccumulator.new
-            buffer = +''
-
-            begin
-              connection.post(stream_url, payload) do |req|
-                req.headers = additional_headers.merge(req.headers) unless additional_headers.empty?
-                req.options.on_data = ndjson_handler(buffer, accumulator, block)
-              end
-              tail = buffer.strip
-              emit_ndjson_line(tail, accumulator, block) unless tail.empty?
-            rescue StandardError => e
-              block&.call(Legion::Extensions::Llm::Canonical::Chunk.error_chunk(error: e, request_id: nil))
-              raise
-            end
-
-            accumulator.flush_pending_chunk.each { |chunk| block&.call(chunk) }
-
-            response = accumulator.to_response(model:)
-            log.debug { "ollama stream completed text_length=#{response.text.to_s.length}" }
-            done = Legion::Extensions::Llm::Canonical::Chunk.done(
+          def stream_response(connection, payload, additional_headers = {}, model: nil, **, &block)
+            response = collect_native_stream(connection: connection, payload: payload, headers: additional_headers,
+                                             model: model, callback: block)
+            block&.call(Legion::Extensions::Llm::Canonical::Chunk.done(
               request_id: nil, usage: response.usage, stop_reason: response.stop_reason
-            )
-            block&.call(done)
+            ))
+            response
+          end
+
+          def collect_native_stream(connection:, payload:, headers:, model:, callback:, **)
+            accumulator = Legion::Extensions::Llm::StreamAccumulator.new
+            log.unknown { "[ollama] action=inference_start operation=stream_chat model=#{payload[:model]}" }
+            consume_native_stream(connection: connection, payload: payload, headers: headers,
+                                  accumulator: accumulator, callback: callback)
+            finish_native_stream(accumulator: accumulator, model: model, callback: callback)
+          rescue StandardError => e
+            handle_exception(e, level: :error, handled: false, operation: 'ollama.stream_chat')
+            callback&.call(Legion::Extensions::Llm::Canonical::Chunk.error_chunk(error: e, request_id: nil))
+            raise
+          end
+
+          def consume_native_stream(connection:, payload:, headers:, accumulator:, callback:, **)
+            buffer = +''
+            connection.post(stream_url, payload) do |request|
+              request.headers = headers.merge(request.headers) unless headers.empty?
+              request.options.on_data = ndjson_handler(buffer, accumulator, callback)
+            end
+            tail = buffer.strip
+            emit_ndjson_line(tail, accumulator, callback) unless tail.empty?
+          end
+
+          def finish_native_stream(accumulator:, model:, callback:, **)
+            accumulator.flush_pending_chunk.each { |chunk| callback&.call(chunk) }
+            response = accumulator.to_response(model: model)
+            log.unknown do
+              "[ollama] action=inference_complete operation=stream_chat stop_reason=#{response.stop_reason}"
+            end
             response
           end
 
@@ -225,12 +265,14 @@ module Legion
 
           def emit_ndjson_line(line, accumulator, block)
             parsed = Legion::JSON.load(line)
-            return unless parsed.is_a?(Hash)
+            raise Faraday::ParsingError, 'ollama stream frame must be an object' unless parsed.is_a?(Hash)
 
+            log.debug { "[ollama] action=stream_frame terminal=#{parsed[:done] == true} bytes=#{line.bytesize}" }
             handle_json_error_chunk(line, nil) if parsed.key?(:error)
             emit_parsed_chunk(parsed, accumulator, block)
           rescue Legion::JSON::ParseError => e
-            handle_exception(e, level: :warn, handled: true, operation: 'ollama.stream_parse')
+            handle_exception(e, level: :warn, handled: false, operation: 'ollama.stream_parse')
+            raise
           end
 
           def emit_parsed_chunk(data, accumulator, block)
@@ -251,15 +293,8 @@ module Legion
 
           def format_messages(messages)
             messages.map do |message|
-              content = message.content
-              payload = { role: message.role.to_s, content: format_content(content) }
-              images = image_payloads(content)
-              payload[:images] = images unless images.empty?
-              payload[:tool_call_id] = message.tool_call_id if message.role.to_sym == :tool && message.tool_call_id
-              payload[:tool_name] = message.name if message.role.to_sym == :tool && message.name
-              tool_calls = translator.tool_calls_for(tool_calls: message.tool_calls)
-              payload[:tool_calls] = tool_calls unless tool_calls.empty?
-              payload
+              { role: message.role.to_s,
+                content: format_content(message.content) }.merge(translator.message_fields(message: message))
             end
           end
 
@@ -277,31 +312,12 @@ module Legion
           # Ollama image wire: the base64 payloads of the canonical :image
           # content blocks (G20a).
           def image_payloads(content)
-            return [] unless content.is_a?(::Array)
-
-            content.filter_map do |block|
-              block.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock) && block.type == :image ? block.data : nil
-            end
+            translator.extract_images(content)
           end
 
           def format_tools(tools)
-            return nil if tools.empty?
-
-            tool_names = tools.values.filter_map do |tool|
-              Legion::Extensions::Llm::Canonical::ToolSchema.tool_name(tool)
-            end
-            log.debug { "ollama provider formatting tools count=#{tools.size} names=#{tool_names.join(',')}" }
-
-            tools.values.map do |tool|
-              {
-                type: 'function',
-                function: {
-                  name: Legion::Extensions::Llm::Canonical::ToolSchema.tool_name(tool),
-                  description: Legion::Extensions::Llm::Canonical::ToolSchema.tool_description(tool),
-                  parameters: Legion::Extensions::Llm::Canonical::ToolSchema.extract(tool)
-                }
-              }
-            end
+            log.debug { "ollama provider formatting tools count=#{tools.size}" }
+            translator.format_tools(tools)
           end
 
           def tool_choice(tool_prefs)
@@ -335,9 +351,9 @@ module Legion
             normalized unless normalized.empty?
           end
 
-          def render_embedding_payload(text, model:, dimensions:)
-            model_id = model.respond_to?(:id) ? model.id : model
-            input_count = text.respond_to?(:size) ? text.size : 1
+          def render_embedding_payload(text, model:, dimensions:, **)
+            model_id = Legion::Extensions::Llm::Provider.model_identity(model)
+            input_count = text.is_a?(Array) ? text.length : 1
             log.debug { "ollama provider rendering embedding payload model=#{model_id} input_count=#{input_count}" }
 
             { model: model_id, input: text, dimensions: dimensions }.compact
@@ -345,27 +361,21 @@ module Legion
 
           # 05 §3 documented artifact: { text:, model:, embedding:
           # Array<Float>, usage: Legion::Extensions::Llm::Canonical::Usage }.
-          def parse_embedding_response(response, model:, text:)
-            body = response.body
-            vectors = if body.key?('embedding')
-                        body['embedding']
-                      elsif text.is_a?(Array)
-                        body['embeddings']
-                      else
-                        body['embeddings']&.first
-                      end
+          def parse_embedding_response(response, model:, text:, **)
+            body = response.body.transform_keys(&:to_sym)
+            vectors = embedding_vectors(body: body, batch: text.is_a?(Array))
+            if body[:prompt_eval_count]
+              usage = Legion::Extensions::Llm::Canonical::Usage.build(input_tokens: body[:prompt_eval_count])
+            end
+            { text: text, model: Legion::Extensions::Llm::Provider.model_identity(model), embedding: vectors,
+              usage: usage }.compact
+          end
 
-            vector_count = vectors.respond_to?(:size) ? vectors.size : 0
-            log.debug { "ollama provider parsed embedding response model=#{model} vector_count=#{vector_count}" }
-            input_tokens = body['prompt_eval_count']
-            usage = Legion::Extensions::Llm::Canonical::Usage.build(input_tokens: input_tokens) if input_tokens
+          def embedding_vectors(body:, batch:, **)
+            return body[:embedding] if body.key?(:embedding)
 
-            {
-              text: text,
-              model: model.respond_to?(:id) ? model.id : model,
-              embedding: vectors,
-              usage: usage
-            }.compact
+            vectors = body[:embeddings]
+            batch ? vectors : vectors&.first
           end
         end
       end

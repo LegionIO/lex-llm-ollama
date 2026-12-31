@@ -1,12 +1,11 @@
 # frozen_string_literal: true
 
-require_relative 'lib/legion/extensions/llm/ollama/version'
+require File.expand_path('lib/legion/extensions/llm/ollama/version', __dir__)
 
 Gem::Specification.new do |spec|
   spec.name          = 'lex-llm-ollama'
   spec.version       = Legion::Extensions::Llm::Ollama::VERSION
   spec.authors       = ['LegionIO']
-  spec.email         = ['matthewdiverson@gmail.com']
   spec.summary       = 'LegionIO LLM Ollama provider extension'
   spec.description   = 'Ollama provider integration for the LegionIO LLM routing framework.'
   spec.homepage      = 'https://github.com/LegionIO/lex-llm-ollama'

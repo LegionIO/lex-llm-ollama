@@ -82,8 +82,6 @@ module Legion
               )
             end
 
-            private
-
             def canonical_params(params)
               Legion::Extensions::Llm::Canonical::Params.from_hash(params)
             end
@@ -99,17 +97,13 @@ module Legion
               [named, params]
             end
 
-            def classify_dispatch_error(error:)
+            def classify_dispatch_error(error:, **)
               return :model_not_ready if model_not_ready?(error: error)
 
-              base_kind = base_classifier.normalize_dispatch_error(error: error).kind
+              base_kind = Legion::Extensions::Llm::Routing::ProviderOutcome.kind_for(error)
               return base_kind unless base_kind == :provider_error && faraday_status_error?(error)
 
               status_kind(dispatch_status(error))
-            end
-
-            def base_classifier
-              @base_classifier ||= Legion::Extensions::Llm::Ollama::Provider.new({})
             end
 
             def faraday_status_error?(error)
@@ -133,7 +127,7 @@ module Legion
               end
             end
 
-            def model_not_ready?(error:)
+            def model_not_ready?(error:, **)
               status = dispatch_status(error)
               return false unless status.is_a?(::Integer) && status >= 500
 
@@ -150,10 +144,17 @@ module Legion
               body && Legion::JSON.dump(body)
             end
 
+            # Optional error response protocols are an external compatibility
+            # edge, not a guard around an available framework dependency.
             def dispatch_status(error)
-              return error.response_status if error.respond_to?(:response_status) && error.response_status
+              status = error.response_status if error.respond_to?(:response_status)
+              return status if status
 
-              response = error.respond_to?(:response) ? error.response : nil
+              response = error.response if error.respond_to?(:response)
+              response_status_value(response: response)
+            end
+
+            def response_status_value(response:, **)
               return response.status if response.respond_to?(:status) && response.status
               return response[:status] if response.respond_to?(:[]) && response[:status]
 
@@ -161,8 +162,7 @@ module Legion
             end
 
             def dispatch_reason(error)
-              reason = error.message.to_s[0, 512]
-              reason.empty? ? 'unknown dispatch error' : reason
+              error.class.name.to_s.empty? ? 'UnknownError' : error.class.name
             end
 
             def provider

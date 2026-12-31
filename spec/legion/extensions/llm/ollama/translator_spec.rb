@@ -57,6 +57,13 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Translator do
     expect(translator.render_request(request)[:messages]).to eq(expected)
   end
 
+  it 'preserves a single admitted canonical image without leaking its representation into text' do
+    image = Legion::Extensions::Llm::Canonical::ContentBlock.image(data: 'aGk=', media_type: 'image/png')
+    message = Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: image)
+    request = Legion::Extensions::Llm::Canonical::Request.build(messages: [message])
+    expect(translator.render_request(request)[:messages]).to eq([{ role: 'user', content: '', images: ['aGk='] }])
+  end
+
   describe '#options_for' do
     it 'does not reference max_thinking_tokens on Canonical::Params' do
       params = Legion::Extensions::Llm::Canonical::Params.build(temperature: 0.5)

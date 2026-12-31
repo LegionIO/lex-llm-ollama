@@ -8,12 +8,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama, '.discover_instances' do
   let(:credential_sources) { Legion::Extensions::Llm::CredentialSources }
   let(:synthetic_default) { described_class.default_settings.dig(:instances, :default) }
 
-  before do
-    allow(credential_sources).to receive(:setting).and_call_original
-    allow(credential_sources).to receive(:setting)
-      .with(:extensions, :llm, :ollama, :instances)
-      .and_return(nil)
-  end
+  before { stub_settings({}) }
 
   it 'normalizes configured instance endpoint aliases to base_url' do
     stub_settings(lab: { endpoint: 'http://lab:11434' })
@@ -87,8 +82,6 @@ RSpec.describe Legion::Extensions::Llm::Ollama, '.discover_instances' do
   end
 
   def stub_settings(instances)
-    allow(credential_sources).to receive(:setting)
-      .with(:extensions, :llm, :ollama, :instances)
-      .and_return(instances)
+    Legion::Settings.loader.settings[:extensions][:llm][:ollama][:instances] = instances
   end
 end
