@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.12] - 2026-12-31
+
+### Fixed
+- Publish structured-output support only from successful completion capability evidence, preserving explicit embedding-only evidence independently of model names.
+- Keep failed, empty, or uninformative model enrichment unknown and restore affirmative evidence on a later successful discovery pass.
+
 ## [0.3.11] - 2026-12-31
 
 ### Fixed

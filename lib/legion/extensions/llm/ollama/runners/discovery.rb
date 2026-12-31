@@ -118,7 +118,14 @@ module Legion
             def fetch_model_detail_safe(model_name:, instance_cfg:)
               conn = build_detail_connection(base_url: catalog_base_url(instance_cfg: instance_cfg))
               response = conn.post('/api/show', Legion::JSON.dump({ model: model_name }))
+              unless response.status.between?(200, 299)
+                raise Faraday::Error, "ollama /api/show returned HTTP #{response.status}"
+              end
+
               body = Legion::JSON.load(response.body)
+              raise Faraday::ParsingError, 'ollama /api/show detail must be an object' unless body.is_a?(Hash)
+              raise Faraday::Error, 'ollama /api/show returned an error' if body.key?(:error)
+
               parse_model_detail(body: body)
             rescue Faraday::Error, Legion::JSON::ParseError => e
               handle_exception(e, level: :warn, operation: 'ollama.runner.discovery.fetch_model_detail',
@@ -262,25 +269,22 @@ module Legion
               end
             end
 
-            # Ollama chat models support structured output (the `format`
-            # parameter) natively — the provider renders the JSON schema
-            # directly. Embedding models don't use it; without /api/show
-            # detail, evidence is :unknown until the next probe enriches it.
-            def resolve_structured_output_evidence(model_name:, model_data:, detail:)
-              if embedding_model?(model_name: model_name, model_data: model_data)
-                return cap_evidence(capability: :structured_output, status: :unsupported,
-                                    source: :provider_implementation)
-              end
+            # Only successful completion capability evidence establishes native
+            # structured-output support. Embedding-only detail is authoritative
+            # regardless of the catalog name; missing evidence stays unknown.
+            def resolve_structured_output_evidence(model_name:, model_data:, detail:, **)
+              capabilities = Array(detail && detail[:capabilities]).map(&:to_s)
+              status = if capabilities.include?('completion')
+                         :supported
+                       elsif capabilities.include?('embedding') || embedding_model?(model_name: model_name,
+                                                                                    model_data: model_data)
+                         :unsupported
+                       else
+                         :unknown
+                       end
 
-              # Without enrichment detail we cannot confirm the model's
-              # suitability — stay :unknown rather than guess.
-              unless detail
-                return cap_evidence(capability: :structured_output, status: :unknown,
-                                    source: :default_false)
-              end
-
-              cap_evidence(capability: :structured_output, status: :supported,
-                           source: :provider_implementation)
+              cap_evidence(capability: :structured_output, status: status,
+                           source: status == :unknown ? :default_false : :provider_implementation)
             end
 
             def embedding_model?(model_name:, model_data:)

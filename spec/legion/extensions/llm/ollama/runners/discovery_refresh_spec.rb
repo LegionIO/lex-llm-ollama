@@ -119,10 +119,10 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
   end
 
   describe 'structured_output capability evidence' do
-    def publish_model(detail:, model: 'example:latest', **)
+    def publish_model(detail:, model: 'example:latest', status: 200, **)
       configure_instances(alpha: { base_url: 'http://127.0.0.1:11435', tier: :direct })
       connection = instance_double(Faraday::Connection)
-      response = instance_double(Faraday::Response, status: 200, body: Legion::JSON.dump(detail))
+      response = instance_double(Faraday::Response, status: status, body: Legion::JSON.dump(detail))
       allow(connection).to receive(:post).with('/api/show', Legion::JSON.dump({ model: model })).and_return(response)
       allow(described_class).to receive_messages(check_health: healthy, fetch_raw_models: [{ name: model }],
                                                  build_detail_connection: connection)
@@ -145,6 +145,39 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
       evidence = lane.capability_evidence[:structured_output]
       expect(evidence.status).to eq(:unsupported)
       expect(evidence.source).to eq(:provider_implementation)
+    end
+
+    it 'honors explicit embedding-only detail independently of the model name' do
+      lane = publish_model(detail: { capabilities: ['embedding'] }, model: 'vectors:latest')
+      expect(lane.capability_evidence[:structured_output].status).to eq(:unsupported)
+    end
+
+    it 'preserves affirmative completion evidence even when the name contains embed' do
+      lane = publish_model(detail: { capabilities: %w[completion embedding] }, model: 'embed-chat:latest')
+      expect(lane.capability_evidence[:structured_output].status).to eq(:supported)
+    end
+
+    [
+      [404, { error: 'model not found', capabilities: ['completion'] }],
+      [503, { capabilities: ['completion'] }],
+      [200, { error: 'model unavailable', capabilities: ['completion'] }],
+      [200, {}],
+      [200, { capabilities: [] }],
+      [200, { model_info: { 'general.architecture': 'llama' } }],
+      [200, []]
+    ].each do |status, detail|
+      it "keeps structured_output unknown for unavailable or uninformative detail #{status}: #{detail.inspect}" do
+        lane = publish_model(detail: detail, status: status)
+        expect(lane.capability_evidence[:structured_output]).to have_attributes(status: :unknown,
+                                                                                source: :default_false)
+      end
+    end
+
+    it 'removes positive evidence after failed enrichment and recovers on a later successful pass' do
+      detail = { capabilities: ['completion'] }
+      expect(publish_model(detail: detail).capability_evidence[:structured_output].status).to eq(:supported)
+      expect(publish_model(detail: detail, status: 503).capability_evidence[:structured_output].status).to eq(:unknown)
+      expect(publish_model(detail: detail).capability_evidence[:structured_output].status).to eq(:supported)
     end
 
     it 'keeps structured_output :unknown when no enrichment detail is available' do

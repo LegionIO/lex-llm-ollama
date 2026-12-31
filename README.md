@@ -81,7 +81,10 @@ extensions:
 `Actor::Discovery` inherits the shared discovery lifecycle.
 `Runners::Discovery` reads `/api/tags` and enriches models through `/api/show`.
 It publishes per-model operation and capability evidence to the shared registry.
-Unknown evidence stays unknown. Embedding widths use explicit supported dimensions
+Structured output requires successful model detail explicitly declaring completion
+capability. Embedding-only detail declares it unsupported regardless of the model
+name; otherwise, failed or uninformative detail leaves it unknown. A later refresh
+can restore supported evidence. Embedding widths use explicit supported dimensions
 or the model's declared architecture, excluding auxiliary component widths.
 Offering reads use the activated registry snapshot without a live request.
 
