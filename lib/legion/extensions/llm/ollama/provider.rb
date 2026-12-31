@@ -198,9 +198,10 @@ module Legion
           def stream_response(connection, payload, additional_headers = {}, model: nil, **, &block)
             response = collect_native_stream(connection: connection, payload: payload, headers: additional_headers,
                                              model: model, callback: block)
-            block&.call(Legion::Extensions::Llm::Canonical::Chunk.done(
+            done = Legion::Extensions::Llm::Canonical::Chunk.done(
               request_id: nil, usage: response.usage, stop_reason: response.stop_reason
-            ))
+            )
+            block&.call(done)
             response
           end
 
