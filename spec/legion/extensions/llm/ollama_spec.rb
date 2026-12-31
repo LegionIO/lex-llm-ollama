@@ -84,7 +84,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
     before { registry.reset! }
     after { registry.reset! }
 
-    def activate_snapshot_instance(tier: :local)
+    def activate_snapshot_instance(tier: :local, **)
       key = Legion::Extensions::Llm::Inventory::Identity::InstanceKey.new(
         provider_family: :ollama, instance_id: 'default'
       )
@@ -92,7 +92,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
       allow(runner).to receive(:fetch_model_detail_safe).and_return(nil)
       draft = runner.build_offering_draft(
         model_id: 'qwen3.6:27b',
-        model_data: { name: 'qwen3.6:27b', digest: 'sha256:specdigest' },
+        model_data: { name: 'qwen3.6:27b', capabilities: ['completion'], digest: 'sha256:specdigest' },
         instance_cfg: { base_url: 'http://127.0.0.1:11435', tier: tier },
         instance_key: key
       )
@@ -138,13 +138,11 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
 
   describe '.discover_instances' do
     before do
-      allow(Legion::Extensions::Llm::CredentialSources).to receive(:setting).and_return(nil)
+      Legion::Settings.loader.settings[:extensions][:llm][:ollama][:instances] = {}
     end
 
     it 'normalizes configured instance endpoint aliases to base_url' do
-      allow(Legion::Extensions::Llm::CredentialSources).to receive(:setting)
-        .with(:extensions, :llm, :ollama, :instances)
-        .and_return({ lab: { endpoint: 'http://lab:11434' } })
+      Legion::Settings.loader.settings[:extensions][:llm][:ollama][:instances] = { lab: { endpoint: 'http://lab:11434' } }
 
       expect(described_class.discover_instances[:lab]).to include(
         base_url: 'http://lab:11434',
@@ -169,7 +167,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
                                               schema: nil, thinking: thinking, tool_prefs: nil)
   end
 
-  def embedding_for(body, text: 'hello')
+  def embedding_for(body, text: 'hello', **)
     provider.send(:parse_embedding_response, fake_response(body), model: 'nomic-embed-text', text: text)
   end
 

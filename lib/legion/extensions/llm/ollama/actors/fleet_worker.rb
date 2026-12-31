@@ -1,14 +1,6 @@
 # frozen_string_literal: true
 
-begin
-  require 'legion/extensions/actors/subscription'
-rescue LoadError
-  nil
-end
-
-unless defined?(Legion::Extensions::Actors::Subscription)
-  raise LoadError, 'LegionIO actor runtime is required for Ollama fleet worker'
-end
+require 'legion/extensions/actors/subscription' unless defined?(Legion::Extensions::Actors::Subscription)
 
 require 'legion/extensions/llm/ollama'
 require 'legion/extensions/llm/ollama/runners/fleet_worker'
@@ -37,7 +29,7 @@ module Legion
             end
 
             def enabled?
-              Legion::Extensions::Llm::Fleet::ProviderResponder.enabled_for?(Ollama.discover_instances)
+              Legion::Extensions::Llm::Fleet::ProviderResponder.enabled_for?(Legion::Extensions::Llm::Ollama.discover_instances)
             end
           end
         end

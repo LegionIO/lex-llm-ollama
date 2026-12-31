@@ -1,5 +1,72 @@
 # Changelog
 
+## [0.3.15] - 2026-12-31
+
+### Fixed
+- Delegate callable parameter folding and dispatch outcomes to the native SDK; preserve canonical parameter identity and programming exceptions.
+- Use one Ollama wire projection for both request paths; leave unspecified thinking to the backend and preserve explicit enabled/disabled values.
+- Bind named discovery callables to their registered instance IDs and reuse the native discovery connection for model detail requests.
+- Publish operation support only from actual native capability evidence, keeping missing, failed and malformed evidence unknown instead of inferring support from model names.
+- Retain request-local NDJSON framing and EOF validation using the existing shared connection, canonical callback, accumulator and failure primitives.
+- Remove canonical-shaped backend passthroughs and test actual native responses and frames against independent canonical expectations.
+
+### Dependencies
+- Require lex-llm 0.8.14 for its native CallableParams API; verify against published lex-llm 0.8.20.
+
+## [0.3.14] - 2026-12-31
+
+### Fixed
+- Use native live extension settings, preserve legacy positional hooks, and accept additive keyword context on owned keyword interfaces.
+- Keep discovery implementation outside reflected runner operations; retain singleton-only opt-in fleet execution without exposing raw envelopes as MCP tools.
+- Respect native completion/embedding evidence independently of aliases, preserve the prior missing-list fallback, and keep explicitly empty or malformed capability lists unknown.
+- Retain the last published snapshot for malformed catalogs, distinguish explicitly empty catalogs, and fail malformed stream frames through the native error path.
+- Preserve a single admitted canonical image in both wire renderers without stringifying its data into visible text.
+- Strengthen native operational logging and remove private implementation copies and unneeded lint suppressions without changing connection retry ownership.
+
+### Development
+- Share native protocol projections and real conformance fixtures; use real settings/exception helpers and require the complete published conformance kit.
+
+## [0.3.13] - 2026-12-31
+
+### Fixed
+- Preserve explicitly configured connection retries and timeouts through registry callable construction without changing native defaults.
+- Render canonical assistant tool history and named tool results in both Ollama request paths.
+- Retain all native streaming tool calls, co-present text/thinking, and a final NDJSON frame without a trailing newline.
+- Route native in-band stream errors through the existing typed provider failure path, including a final error frame without a newline.
+
+## [0.3.12] - 2026-12-31
+
+### Fixed
+- Publish structured-output support only from successful completion capability evidence, preserving explicit embedding-only evidence independently of model names.
+- Keep failed, empty, or uninformative model enrichment unknown and restore affirmative evidence on a later successful discovery pass.
+
+## [0.3.11] - 2026-12-31
+
+### Fixed
+- Reject the unsupported `submit_once` callable option before inference, preserving ordinary configured connection retries.
+- Preserve canonical schema rendering, discovery evidence, and native exception reporting against published shared LLM dependencies.
+
+### Development
+- Resolve shared LLM dependencies from RubyGems and keep provider specs offline.
+
+## [0.3.10] - 2026-12-28
+
+### Fixed
+- Send canonical structured-output schemas as the Ollama chat `format`.
+
+## [0.3.9] - 2026-12-19
+
+### Fixed
+- Publish the native embedding width from the model architecture in Ollama’s `/api/show` response so the router can select models for dimension-constrained requests. Preserve explicit supported dimension lists.
+
+## [0.3.8] - 2026-12-18
+
+### Dependencies
+- Require `legion-logging` 1.5.0 or later for native exception reporting in standalone and hosted use.
+
+### Fixed
+- Keep discovery and provider specs offline even when an Ollama daemon is running on a fixture port.
+
 ## [0.3.7] - 2025-08-25
 
 ### Fixed

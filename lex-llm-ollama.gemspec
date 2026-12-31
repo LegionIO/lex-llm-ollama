@@ -1,12 +1,11 @@
 # frozen_string_literal: true
 
-require_relative 'lib/legion/extensions/llm/ollama/version'
+require File.expand_path('lib/legion/extensions/llm/ollama/version', __dir__)
 
 Gem::Specification.new do |spec|
   spec.name          = 'lex-llm-ollama'
   spec.version       = Legion::Extensions::Llm::Ollama::VERSION
   spec.authors       = ['LegionIO']
-  spec.email         = ['matthewdiverson@gmail.com']
   spec.summary       = 'LegionIO LLM Ollama provider extension'
   spec.description   = 'Ollama provider integration for the LegionIO LLM routing framework.'
   spec.homepage      = 'https://github.com/LegionIO/lex-llm-ollama'
@@ -24,12 +23,9 @@ Gem::Specification.new do |spec|
   spec.require_paths = ['lib']
 
   spec.add_dependency 'legion-json', '>= 1.2.1'
-  spec.add_dependency 'legion-logging', '>= 1.3.2'
+  spec.add_dependency 'legion-logging', '>= 1.5.0'
   spec.add_dependency 'legion-settings', '>= 1.4.2'
   spec.add_dependency 'legion-transport', '>= 1.4.14'
-  # 0.8.0 is the contract cut this gem conforms to: canonical-only provider
-  # funnel (central enforce_canonical_messages!), Canonical::Response/Chunk
-  # output, Registry-snapshot discovery read path, fleet protocol v3, and the
-  # legacy Llm::* type rip.
-  spec.add_dependency 'lex-llm', '>= 0.8.0'
+  # Fleet::CallableParams is the native canonical dispatch boundary from 0.8.14.
+  spec.add_dependency 'lex-llm', '>= 0.8.14'
 end

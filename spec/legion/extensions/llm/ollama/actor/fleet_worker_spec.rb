@@ -44,4 +44,12 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Actor::FleetWorker do
 
     expect(actor.enabled?).to be(true)
   end
+
+  it 'keeps fleet response disabled when no configured instance explicitly opts in' do
+    allow(Legion::Extensions::Llm::Ollama).to receive(:discover_instances).and_return({})
+    expect(actor.enabled?).to be(false)
+    allow(Legion::Extensions::Llm::Ollama).to receive(:discover_instances)
+      .and_return(local: { fleet: { respond_to_requests: false } })
+    expect(actor.enabled?).to be(false)
+  end
 end

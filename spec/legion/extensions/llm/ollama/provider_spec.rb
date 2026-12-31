@@ -18,10 +18,6 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
     "#{Legion::JSON.dump(obj)}\n"
   end
 
-  def drain(buffer, accumulator, block = nil)
-    provider.send(:drain_ndjson_buffer, buffer, accumulator, block)
-  end
-
   def build_chunk(data)
     provider.send(:build_chunk, data)
   end
@@ -31,7 +27,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
   end
 
   def completion_response(content:, model: 'qwen3:latest', thinking: nil, tokens: [10, 5],
-                          done: nil, tool_calls: nil)
+                          done: nil, tool_calls: nil, **)
     message = { 'role' => 'assistant', 'content' => content }
     message['thinking'] = thinking if thinking
     message['tool_calls'] = tool_calls if tool_calls
@@ -84,47 +80,59 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
   end
 
   # -----------------------------------------------------------------------
-  # NDJSON streaming parser — drain_ndjson_buffer (feeds the shared accumulator)
+  # NDJSON request framing under the inherited canonical stream callback.
   # -----------------------------------------------------------------------
-  describe '#drain_ndjson_buffer' do
-    let(:accumulator) { Legion::Extensions::Llm::StreamAccumulator.new }
+  describe '#build_on_data_handler' do
     let(:emitted) { [] }
-    let(:block) { proc { |chunk| emitted << chunk } }
+    let(:handler) { provider.send(:handle_stream) { |chunk| emitted << chunk } }
 
-    it 'emits a Canonical::Chunk per complete NDJSON line and empties the buffer' do
-      buf = ndjson('message' => { 'content' => 'hello' })
-      drain(buf, accumulator, block)
-      expect(emitted).to all(be_a(Legion::Extensions::Llm::Canonical::Chunk))
-      expect(emitted.map(&:delta)).to eq(['hello'])
-      expect(buf).to be_empty
+    def feed(handler, bytes)
+      handler.call(bytes, bytes.bytesize, Faraday::Env.new(status: 200))
     end
 
-    it 'emits each chunk to the block in order' do
-      buf = ndjson('message' => { 'content' => 'a' }) + ndjson('message' => { 'content' => 'b' })
-      drain(buf, accumulator, block)
+    it 'emits complete native lines as canonical chunks in order' do
+      feed(handler, ndjson(message: { content: 'a' }) + ndjson(message: { content: 'b' }))
+      expect(emitted).to all(be_a(Legion::Extensions::Llm::Canonical::Chunk))
       expect(emitted.map(&:delta)).to eq(%w[a b])
     end
 
-    context 'with a split input buffer' do
-      let(:buf) { +'{"message":{"con' }
-
-      it 'holds the partial line and yields nothing' do
-        drain(buf, accumulator, block)
-        expect(emitted).to be_empty
-      end
-
-      it 'emits the line once the rest arrives' do
-        drain(buf, accumulator, block)
-        buf << %(tent":"world"}}\n)
-        drain(buf, accumulator, block)
-        expect(emitted.map(&:delta)).to eq(['world'])
-      end
+    it 'retains the native Faraday 1 callback shape through the shared handler' do
+      frames = []
+      callback = Legion::Extensions::Llm::Ollama::Helpers::NdjsonStream.new(
+        on_frame: frames.method(:push), on_error: provider.method(:handle_json_error_chunk),
+        on_failed_response: provider.method(:handle_failed_response), faraday_v1: true
+      )
+      bytes = ndjson(message: { content: 'legacy callback' })
+      callback.call(bytes, bytes.bytesize)
+      expect(frames).to eq([{ message: { content: 'legacy callback' } }])
     end
 
-    it 'skips blank lines and malformed JSON lines without raising' do
-      buf = "\n\nnot json\n#{ndjson('message' => { 'content' => 'valid' })}"
-      expect { drain(buf, accumulator, block) }.not_to raise_error
+    it 'holds a partial line until the remaining bytes arrive' do
+      feed(handler, '{"message":{"con')
+      expect(emitted).to be_empty
+      feed(handler, %(tent":"world"}}\n))
+      expect(emitted.map(&:delta)).to eq(['world'])
+    end
+
+    it 'keeps framing state independent for interleaved requests on the same provider' do
+      other = []
+      other_handler = provider.send(:handle_stream) { |chunk| other << chunk }
+      feed(handler, '{"message":{"content":"fir')
+      feed(other_handler, ndjson(message: { content: 'second' }))
+      feed(handler, 'st"}}')
+      handler.finish
+      other_handler.finish
+      expect(emitted.map(&:delta)).to eq(['first'])
+      expect(other.map(&:delta)).to eq(['second'])
+    end
+
+    it 'skips blank lines without dropping native data' do
+      feed(handler, "\n\n#{ndjson(message: { content: 'valid' })}")
       expect(emitted.map(&:delta)).to eq(['valid'])
+    end
+
+    it 'raises the existing parse error for malformed complete frames' do
+      expect { feed(handler, "not json\n") }.to raise_error(Legion::JSON::ParseError)
     end
   end
 
@@ -132,7 +140,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
   # Streaming contract — stream_response (05 O5, 08 R2)
   # -----------------------------------------------------------------------
   describe '#stream_response' do
-    def fake_streaming_connection(lines, status: 200)
+    def fake_streaming_connection(lines, status: 200, **)
       connection = Object.new
       connection.define_singleton_method(:post) do |_path, _payload, &request_block|
         req = Struct.new(:headers, :options).new({}, Struct.new(:on_data).new(nil))
@@ -140,7 +148,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
         env = Faraday::Env.new
         env.status = status
         lines.each { |line| req.options.on_data.call(line, line.bytesize, env) }
-        Struct.new(:body).new('')
+        nil
       end
       connection
     end
@@ -148,7 +156,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
     # Drives the PUBLIC funnel (stream_chat -> complete -> render_payload ->
     # stream_response) so the whole production path executes; the fake
     # connection replaces only the HTTP boundary.
-    def run_stream(lines, status: 200)
+    def run_stream(lines, status: 200, **)
       provider.instance_variable_set(:@connection, fake_streaming_connection(lines, status: status))
       chunks = []
       messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
@@ -203,6 +211,101 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
       expect(response.thinking.content).to eq('step 1 step 2')
     end
 
+    it 'retains every tool call and co-present text/thinking from a native frame' do
+      calls = [
+        { function: { index: 0, name: 'lookup', arguments: { q: 'one' } } },
+        { function: { index: 1, name: 'lookup', arguments: { q: 'two' } } },
+        { id: 'wire_3', function: { index: 2, name: 'lookup', arguments: { q: 'three' } } }
+      ]
+      response, chunks = run_stream([
+                                      ndjson(message: { content: 'answer', thinking: 'reasoning', tool_calls: calls },
+                                             done: true, done_reason: 'stop', prompt_eval_count: 7, eval_count: 4)
+                                    ])
+      expect(response.text).to eq('answer')
+      expect(response.thinking.content).to eq('reasoning')
+      expect(response.tool_calls.map(&:arguments)).to eq([{ 'q' => 'one' }, { 'q' => 'two' }, { 'q' => 'three' }])
+      expect(response.tool_calls.map(&:id).uniq.size).to eq(3)
+      expect(response.tool_calls.last.id).to eq('wire_3')
+      expect(chunks.select(&:tool_call_delta?).map { |chunk| chunk.tool_call[:index] }).to eq([0, 1, 2])
+      expect(chunks.count(&:done?)).to eq(1)
+      expect(response.usage.input_tokens).to eq(7)
+    end
+
+    it 'preserves existing string fragments and their native function indexes' do
+      calls = [
+        { id: 'a', function: { index: 0, name: 'lookup', arguments: '{"q":' } },
+        { id: 'b', function: { index: 1, name: 'lookup', arguments: '{"q":' } },
+        { function: { index: 0, arguments: '"one"}' } },
+        { function: { index: 1, arguments: '"two"}' } }
+      ]
+      frames = calls.map { |call| ndjson(message: { tool_calls: [call] }) }
+      response, = run_stream(frames + [ndjson(done: true, done_reason: 'stop')])
+      expect(response.tool_calls.map(&:id)).to eq(%w[a b])
+      expect(response.tool_calls.map(&:arguments)).to eq([{ 'q' => 'one' }, { 'q' => 'two' }])
+    end
+
+    it 'drains a split final frame without a newline before publishing the terminal chunk' do
+      line = ndjson(message: { content: 'tail' }, done: true, done_reason: 'stop',
+                    prompt_eval_count: 7, eval_count: 4).chomp
+      response, chunks = run_stream([line[0, 17], line[17..]])
+      expect(response.text).to eq('tail')
+      expect(response.usage.output_tokens).to eq(4)
+      expect(chunks.count(&:done?)).to eq(1)
+      expect(chunks.last).to be_done
+    end
+
+    it 'raises for a truncated final frame before successful terminal publication' do
+      frames = [ndjson(message: { content: 'partial' }), '{"message":']
+      provider.instance_variable_set(:@connection, fake_streaming_connection(frames))
+      chunks = []
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+      expect do
+        provider.stream_chat(messages, model: 'example') { |chunk| chunks << chunk }
+      end.to raise_error(Legion::JSON::ParseError)
+      expect(chunks.count(&:error?)).to eq(1)
+      expect(chunks).not_to include(be_done)
+    end
+
+    it 'does not emit a second terminal signal when the done callback itself raises' do
+      provider.instance_variable_set(:@connection, fake_streaming_connection([ndjson(done: true, done_reason: 'stop')]))
+      chunks = []
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+      expect do
+        provider.stream_chat(messages, model: 'example') do |chunk|
+          chunks << chunk
+          raise 'terminal callback failed' if chunk.done?
+        end
+      end.to raise_error(RuntimeError, 'terminal callback failed')
+      expect(chunks.count(&:done?)).to eq(1)
+      expect(chunks).not_to include(be_error)
+    end
+
+    it 'ends malformed-frame failure with an error chunk and raise, never successful done' do
+      provider.instance_variable_set(:@connection, fake_streaming_connection(["not json\n"]))
+      chunks = []
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+      expect do
+        provider.stream_chat(messages, model: 'example') { |chunk| chunks << chunk }
+      end.to raise_error(Legion::JSON::ParseError)
+      expect(chunks.count(&:error?)).to eq(1)
+      expect(chunks).not_to include(be_done)
+    end
+
+    [true, false].each do |newline|
+      it "reports native in-band errors without a successful terminal chunk (newline: #{newline})" do
+        line = ndjson(error: 'Server busy')
+        line = line.chomp unless newline
+        chunks = []
+        provider.instance_variable_set(:@connection, fake_streaming_connection([line]))
+        messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+        expect do
+          provider.stream_chat(messages, model: 'qwen3:8b') { |chunk| chunks << chunk }
+        end.to raise_error(Legion::Extensions::Llm::ServerError)
+        expect(chunks.count(&:error?)).to eq(1)
+        expect(chunks).not_to include(be_done)
+      end
+    end
+
     it 'raises the typed error and emits an error chunk on a non-200 stream' do
       chunks = []
       error_lines = [ndjson('error' => 'Server busy')]
@@ -250,6 +353,13 @@ final answer')
       expect(msg.usage.output_tokens).to eq(6)
     end
 
+    it 'gives separate canonical identities to repeated id-less native function calls' do
+      calls = %w[one two].map { |value| { 'function' => { 'name' => 'lookup', 'arguments' => { 'q' => value } } } }
+      response = completion_response(content: '', tool_calls: calls)
+      expect(response.tool_calls.map(&:id).uniq.size).to eq(2)
+      expect(response.tool_calls.map(&:arguments)).to eq([{ 'q' => 'one' }, { 'q' => 'two' }])
+    end
+
     it 'maps the done_reason wire spelling to the canonical stop reason' do
       msg = completion_response(content: 'ok', done: true)
       expect(msg.stop_reason).to eq(:end_turn)
@@ -285,10 +395,10 @@ final answer')
       expect(payload[:options]).to eq(temperature: 0.2, num_predict: 1024)
     end
 
-    it 'renders an empty options hash and think: false when no params or thinking are set' do
+    it 'renders empty options and leaves unspecified thinking to the backend' do
       payload = render([user_message])
       expect(payload[:options]).to eq({})
-      expect(payload[:think]).to be(false)
+      expect(payload).not_to have_key(:think)
     end
 
     it 'renders think: true for an enabled Thinking::Config' do
@@ -312,6 +422,9 @@ final answer')
       payload = render([message])
       expect(payload[:messages].first[:content]).to eq('hi')
       expect(payload[:messages].first[:images]).to eq(['aGk='])
+
+      single = Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: image)
+      expect(render([single])[:messages].first).to eq(role: 'user', content: '', images: ['aGk='])
     end
 
     it 'renders tool-role messages with their tool_call_id' do
@@ -320,6 +433,63 @@ final answer')
       )
       payload = render([message])
       expect(payload[:messages].first).to eq(role: 'tool', content: 'result', tool_call_id: 'call_1')
+    end
+
+    context 'with structured output (Executor-shaped response_format)' do
+      let(:json_schema) do
+        {
+          type: 'json_schema',
+          json_schema: {
+            name: 'review',
+            schema: {
+              type: 'object',
+              properties: { score: { type: 'integer' }, summary: { type: 'string' } },
+              required: %w[score summary]
+            }
+          }
+        }
+      end
+
+      it 'unwraps the canonical json_schema envelope into the raw schema for the Ollama format key' do
+        params = Legion::Extensions::Llm::Canonical::Params.build(response_format: json_schema)
+        payload = render([user_message], params: params)
+
+        expect(payload[:format]).to eq(
+          type: 'object',
+          properties: { score: { type: 'integer' }, summary: { type: 'string' } },
+          required: %w[score summary]
+        )
+      end
+
+      it 'renders the raw schema directly when passed as the schema kwarg (legacy path)' do
+        raw_schema = { type: 'object', properties: { name: { type: 'string' } } }
+        payload = render([user_message], schema: raw_schema)
+
+        expect(payload[:format]).to eq(raw_schema)
+      end
+
+      it 'renders json_object type as the bare "json" string' do
+        params = Legion::Extensions::Llm::Canonical::Params.build(
+          response_format: { type: 'json_object' }
+        )
+        payload = render([user_message], params: params)
+
+        expect(payload[:format]).to eq('json')
+      end
+
+      it 'omits the format key when response_format type is text' do
+        params = Legion::Extensions::Llm::Canonical::Params.build(
+          response_format: { type: 'text' }
+        )
+        payload = render([user_message], params: params)
+
+        expect(payload).not_to have_key(:format)
+      end
+
+      it 'omits the format key when neither schema nor response_format is present' do
+        payload = render([user_message])
+        expect(payload).not_to have_key(:format)
+      end
     end
   end
 end

@@ -8,12 +8,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama, '.discover_instances' do
   let(:credential_sources) { Legion::Extensions::Llm::CredentialSources }
   let(:synthetic_default) { described_class.default_settings.dig(:instances, :default) }
 
-  before do
-    allow(credential_sources).to receive(:setting).and_call_original
-    allow(credential_sources).to receive(:setting)
-      .with(:extensions, :llm, :ollama, :instances)
-      .and_return(nil)
-  end
+  before { stub_settings({}) }
 
   it 'normalizes configured instance endpoint aliases to base_url' do
     stub_settings(lab: { endpoint: 'http://lab:11434' })
@@ -35,6 +30,15 @@ RSpec.describe Legion::Extensions::Llm::Ollama, '.discover_instances' do
     expect(discover.keys).to contain_exactly(:alpha, :beta)
     expect(discover[:alpha][:base_url]).to eq('http://alpha:11434')
     expect(discover[:beta][:base_url]).to eq('http://beta:11434')
+  end
+
+  it 'binds the exact registered outer name without deriving or accepting a second identity' do
+    stub_settings(primary: { endpoint: 'http://shared:11434', instance_id: 'different' },
+                  secondary: { endpoint: 'http://shared:11434' })
+
+    expect(discover[:primary][:instance_id]).to eq('primary')
+    expect(discover[:secondary][:instance_id]).to eq('secondary')
+    expect(discover.values.map { |config| config[:base_url] }.uniq).to eq(['http://shared:11434'])
   end
 
   it 'includes the default template in configured discovery' do
@@ -87,8 +91,6 @@ RSpec.describe Legion::Extensions::Llm::Ollama, '.discover_instances' do
   end
 
   def stub_settings(instances)
-    allow(credential_sources).to receive(:setting)
-      .with(:extensions, :llm, :ollama, :instances)
-      .and_return(instances)
+    Legion::Settings.loader.settings[:extensions][:llm][:ollama][:instances] = instances
   end
 end

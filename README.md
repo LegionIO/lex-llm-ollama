@@ -1,184 +1,85 @@
 # lex-llm-ollama
 
-LegionIO LLM provider extension for [Ollama](https://ollama.ai).
+Ollama provider adapter for LegionIO. Requires Ruby 3.4 or later and
+`lex-llm >= 0.8.14`. The optional `legion-llm` host owns higher-level routing;
+this gem owns Ollama request translation, NDJSON parsing and provider discovery.
 
-This gem lives under `Legion::Extensions::Llm::Ollama` and depends on `lex-llm >= 0.4.3` for shared provider-neutral routing, response normalization, fleet envelopes, responder execution, transport, and registry primitives. It does not carry a runtime `legion-llm` dependency; `legion-llm` owns higher-level routing and discovers this provider through normal extension loading.
+## Installation
 
-Load it with `require 'legion/extensions/llm/ollama'`.
+Add `gem 'lex-llm-ollama'` to the application's Gemfile, then run `bundle install`.
+Load the extension with `require 'legion/extensions/llm/ollama'`.
 
-## What It Provides
+## Provider operations
 
-| Feature | Endpoint | Provider Method |
-|---------|----------|----------------|
-| Chat completion | `POST /api/chat` | Inherited from `Lex-llm` base provider |
-| Streaming chat | `POST /api/chat` | `stream_response` |
-| List models | `GET /api/tags` | `list_models` |
-| Running models | `GET /api/ps` | `list_running_models` |
-| Model details | `POST /api/show` | `show_model`, `fetch_model_detail` |
-| Pull models | `POST /api/pull` | `pull_model` |
-| Embeddings | `POST /api/embed` | Inherited from `Lex-llm` base provider |
-| Readiness check | `GET /api/version` | `readiness(live: false)` |
+| Operation | Ollama endpoint | Result |
+| --- | --- | --- |
+| `chat` | `POST /api/chat` | `Legion::Extensions::Llm::Canonical::Response` |
+| `stream_chat` | `POST /api/chat` | Canonical chunks, then the accumulated Canonical response |
+| `embed` | `POST /api/embed` | Hash containing `text`, `model`, `embedding` and available usage |
+| `discover_offerings` | Activated registry snapshot | Published offerings for the configured instance |
+| `list_running_models` | `GET /api/ps` | Running model hashes |
+| `show_model`, `fetch_model_detail` | `POST /api/show` | Native details or normalized context/capability details |
+| `pull_model` | `POST /api/pull` | Native pull response |
 
-All responses pass through the shared `Lex-llm` normalization layer: `Message`, `Chunk`, `Embedding`, and `Model::Info`.
-
-## File Index
-
-```
-lib/
-  legion/extensions/llm/ollama.rb              # Extension entry point, instance discovery, default settings
-  legion/extensions/llm/ollama/provider.rb     # Provider — chat, stream, embed, models, offerings
-  legion/extensions/llm/ollama/version.rb      # VERSION constant
-  legion/extensions/llm/ollama/actors/
-    discovery_refresh.rb                       # Periodic model discovery actor (Every, 30min default)
-    fleet_worker.rb                            # Fleet request subscription actor (Subscription)
-  legion/extensions/llm/ollama/runners/
-    fleet_worker.rb                            # Fleet request execution runner (delegates to lex-llm)
-```
-
-## Architecture
-
-```
-Legion::Extensions::Llm::Ollama
-├── Provider                          # Ollama provider implementation
-│   ├── Capabilities                  # Capability predicates (chat, streaming, vision, functions, embeddings)
-│   ├── #render_payload               # Build Ollama chat payload from messages, tools, schema
-│   ├── #stream_response              # NDJSON streaming via Faraday on_data
-│   ├── #discover_offerings           # Build ModelOffering array from live/cached models
-│   ├── #fetch_model_detail           # Call /api/show, extract context_window + capabilities
-│   ├── #render_embedding_payload     # Build Ollama embedding payload
-│   └── (inherited from lex-llm)      # Chat, embedding, connection, registry helpers
-├── Actor::DiscoveryRefresh           # Every actor; refreshes model list, repopulates auto rules
-├── Actor::FleetWorker                # Subscription actor; gates on respond_to_requests
-└── Runners::FleetWorker              # Module function; delegates to ProviderResponder.call
-
-Shared from lex-llm:
-├── Fleet::ProviderResponder          # Fleet request execution harness
-├── RegistryPublisher                 # Publishes readiness + model events to llm.registry
-├── RegistryEventBuilder              # Builds registry event payloads
-├── AutoRegistration                  # Self-registers discovered instances
-└── CredentialSources                 # Socket probing + setting lookup for instance discovery
-```
-
-## Key Classes
-
-### `Legion::Extensions::Llm::Ollama` (module)
-
-- **`default_settings`** — Returns the full settings schema via `Lex-llm.provider_settings`.
-- **`provider_class`** — Returns `Provider`.
-- **`discover_instances`** — Probes `127.0.0.1:11434` socket + reads configured instances from settings.
-- **`normalize_instance_config(config)`** — Normalizes `endpoint`/`api_base`/`ollama_api_base` aliases to `base_url`.
-- **`registry_publisher`** — Lazily instantiated `RegistryPublisher` for the `:ollama` family.
-
-### `Provider`
-
-Extends `Legion::Extensions::Llm::Provider`. Implements the Ollama-specific contract:
-
-| Method | Purpose |
-|--------|---------|
-| `api_base` | Resolves base URL from `resolve_base_url`, settings, or default `127.0.0.1:11434` |
-| `completion_url` | `/api/chat` |
-| `stream_url` | `/api/chat` |
-| `models_url` | `/api/tags` |
-| `running_models_url` | `/api/ps` |
-| `show_model_url` | `/api/show` |
-| `embedding_url` | `/api/embed` |
-| `pull_url` | `/api/pull` |
-| `version_url` | `/api/version` |
-| `list_running_models` | GET `/api/ps`, returns array of running model hashes |
-| `readiness(live:)` | Checks Ollama version endpoint; publishes readiness event when `live: true` |
-| `list_models` | GET `/api/tags`, parses and publishes model events via registry |
-| `show_model(model)` | POST `/api/show`, returns raw model detail hash |
-| `fetch_model_detail(model)` | Wraps `show_model`; extracts `context_window` and `capabilities` |
-| `pull_model(model, stream:)` | POST `/api/pull` to download a model |
-| `discover_offerings(live:)` | Builds `ModelOffering` array from live or cached models |
-| `render_payload(...)` | Converts Legion messages/tools to Ollama NDJSON format |
-| `stream_response(conn, payload)` | Posts with Faraday `on_data` handler for NDJSON streaming |
-| `parse_completion_response(resp)` | Normalizes Ollama chat response to `Legion::Extensions::Llm::Message` |
-| `build_chunk(data)` | Normalizes a stream NDJSON line to `Legion::Extensions::Llm::Chunk` |
-| `render_embedding_payload(text, model:, dimensions:)` | Builds embedding request body |
-| `parse_embedding_response(resp, ...)` | Normalizes embedding response to `Legion::Extensions::Llm::Embedding` |
-
-### `Capabilities` (module inside Provider)
-
-Module functions providing capability predicates used during offering construction:
-
-| Method | Always Returns |
-|--------|---------------|
-| `chat?(model)` | `true` |
-| `streaming?(model)` | `true` |
-| `vision?(model)` | `true` |
-| `functions?(model)` | `true` |
-| `embeddings?(model)` | `true` |
-
-### `CONTEXT_WINDOWS` (constant)
-
-Static fallback map keyed by model name prefix (e.g., `'qwen3' => 128_000`). Used when `/api/show` is unavailable to infer context window. Covers qwen, llama, gemma, mistral, deepseek, phi, command-r, codellama, and embedding families.
-
-### `Actor::DiscoveryRefresh`
-
-An `Every` actor that runs every 30 minutes (configurable via `settings[:extensions][:llm][:ollama][:discovery_interval]`). On each tick:
-
-1. Calls `Legion::LLM::Discovery.refresh_discovered_models!(provider: :ollama)`
-2. Repopulates auto routing rules if `Legion::LLM::Router` is available
-3. Invalidates the offerings cache if `Legion::LLM::Inventory` is available
-
-### `Actor::FleetWorker`
-
-A `Subscription` actor that starts only when at least one instance has `fleet.respond_to_requests: true`. Routes messages to the fleet worker runner.
-
-### `Runners::FleetWorker`
-
-A module with `handle_fleet_request(payload, delivery:, properties:)`. Delegates to `Legion::Extensions::Llm::Fleet::ProviderResponder.call` with the Ollama provider family, provider class, and instance discovery lambda.
-
-## Defaults
+Chat accepts Canonical messages and `Canonical::Params` sampling controls; noncanonical sampling hashes fail before HTTP submission.
+Single canonical images and image arrays retain the admitted base64 data in native image fields. Structured output accepts
+a raw schema or the canonical `json_schema` envelope; both rendering paths send
+the raw JSON Schema in Ollama's `format` field. `json_object` maps to `"json"` and
+`text` omits the field. Tools and thinking use the shared Canonical contracts.
+Both request paths use the same native wire projection. Unspecified thinking omits
+`think` and leaves the backend default intact; explicit disabled/enabled thinking
+sends `false`/`true`. Earlier direct-provider releases sent `think: false` for an
+unspecified value, so clients requiring thinking off must now request it explicitly.
 
 ```ruby
-Legion::Extensions::Llm::Ollama.default_settings
-# {
-#   enabled: true,
-#   provider_family: :ollama,
-#   instances: {
-#     default: {
-#       endpoint: 'http://127.0.0.1:11434',
-#       default_model: 'qwen3.5:latest',
-#       tier: :local,
-#       transport: :http,
-#       credentials: {},
-#       usage: { inference: true, embedding: true, image: false },
-#       limits: { concurrency: 1 },
-#       fleet: {
-#         enabled: false,
-#         respond_to_requests: false,
-#         capabilities: %i[chat stream_chat embed],
-#         lanes: [],
-#         concurrency: 1,
-#         queue_suffix: nil
-#       }
-#     }
-#   }
-# }
+require 'legion/extensions/llm/ollama'
+
+provider = Legion::Extensions::Llm::Ollama::Provider.new(
+  base_url: 'http://127.0.0.1:11434'
+)
+messages = [
+  Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'Hello')
+]
+params = Legion::Extensions::Llm::Canonical::Params.build(temperature: 0.7)
+
+response = provider.chat(messages, model: 'example:latest', params: params)
+provider.stream_chat(messages, model: 'example:latest', params: params) do |chunk|
+  print chunk.delta if chunk.text_delta?
+end
+embedding = provider.embed(text: 'Hello', model: 'example-embed:latest')
+provider.disconnect
 ```
 
-## Configuration
+With a callback, `stream_chat` uses Ollama's NDJSON protocol. Without a callback,
+the native funnel returns one JSON completion as a Canonical response; Fleet v3
+uses that final-response contract. Streaming retains, tool and thinking chunks, shared
+response accumulation, usage, one terminal done chunk, and typed failures.
+Assistant tool-call history and named results are preserved on subsequent turns.
+All tool calls in a native frame remain distinct, including repeated function
+names; a final frame is consumed even without a trailing newline. Malformed JSON
+lines raise through native exception handling instead of producing partial success. Native error frames raise
+through the shared provider failure path and emit an error chunk without a
+successful terminal chunk. The provider finishes each request’s NDJSON framing at
+HTTP completion before returning the canonical aggregate and terminal chunk.
+The shared SDK owns the connection, canonical callbacks, accumulation and typed
+failure mapping; no additional SDK version or EOF hook is required.
 
-### Instance Discovery
+## Retries and unsupported options
 
-`discover_instances` auto-detects a local instance when the socket at `127.0.0.1:11434` is reachable. Additional instances can be defined in settings using any of the recognized endpoint aliases (`base_url`, `endpoint`, `api_base`, `ollama_api_base`); the extension normalizes all to `base_url`.
+Registry callables preserve explicitly configured `max_retries`, retry timing
+and timeout settings on the shared provider connection. Omitted controls retain
+the native connection defaults. An ordinary call can perform multiple physical
+submissions. This adapter does not establish a one-physical-submission guarantee. The withdrawn
+`submit_once` callable option is rejected whenever supplied, including `false`
+or `nil`, before provider dispatch. It is never forwarded or folded into model
+parameters. Operations requiring a stronger submission bound remain unavailable
+until their execution owner establishes that contract.
 
-```yaml
-extensions:
-  llm:
-    ollama:
-      discovery_interval: 1800          # DiscoveryRefresh actor interval (seconds)
-      instances:
-        lab:
-          base_url: http://ollama-lab:11434
-          default_model: qwen3.5:latest
-```
+## Discovery and configuration
 
-### Fleet Responder
-
-Provider instances can opt in to consuming Legion LLM fleet requests. The fleet actor only starts when at least one instance enables `respond_to_requests`, and the runner delegates execution to the shared `lex-llm` responder helper.
+Discovery reads instances present in the native settings tree, including a merged
+`instances.default`. It does not scan ports or create entries from endpoint fallbacks. Endpoint aliases `endpoint`, `api_base` and
+`ollama_api_base` normalize to `base_url`.
 
 ```yaml
 extensions:
@@ -186,84 +87,70 @@ extensions:
     ollama:
       instances:
         local:
+          endpoint: http://127.0.0.1:11434
+          tier: local
           fleet:
-            enabled: true
-            respond_to_requests: true
-            capabilities:
-              - chat
-              - stream_chat
-              - embed
+            enabled: false
+            respond_to_requests: false
 ```
 
-## Ollama API Surface
+`Actor::Discovery` inherits the shared discovery lifecycle.
+`Runners::Discovery` reads `/api/tags` and enriches models through `/api/show`.
+Its non-runner discovery helper publishes per-model operation and capability
+evidence through the existing shared registry lifecycle. Malformed catalogs keep
+the last snapshot; an explicit empty models array removes the published lanes.
+Native completion and embedding facts are independent of the model alias and
+can publish both operations. Missing, explicitly empty or malformed capability
+lists remain unknown and publish no supported operation. Model names and operator
+permissions never establish backend support. Older servers that omit capabilities
+from both tags and successful show responses therefore publish no operation lanes;
+explicit standalone calls with a model remain available.
 
-| Legion Method | Ollama Route | HTTP Verb |
-|---------------|-------------|-----------|
-| Chat | `/api/chat` | POST |
-| Stream chat | `/api/chat` | POST |
-| List models | `/api/tags` | GET |
-| Running models | `/api/ps` | GET |
-| Model details | `/api/show` | POST |
-| Pull model | `/api/pull` | POST |
-| Embeddings | `/api/embed` | POST |
-| Readiness | `/api/version` | GET |
+Structured output requires successful model detail explicitly declaring completion
+capability. Embedding-only detail declares it unsupported regardless of the model
+name; otherwise, failed or uninformative detail leaves it unknown. A later refresh
+can restore supported evidence. Embedding widths use explicit supported dimensions
+or the model's declared architecture, excluding auxiliary component widths.
+Offering reads use the activated registry snapshot for the exact configured
+instance ID without a live request. A zero-weight lane remains visible in that
+catalog; selection eligibility belongs to the shared routing owner.
 
-## Error Handling
+Fleet execution uses `Actor::FleetWorker`, `Runners::FleetWorker` and the shared
+responder with its existing policy, identity and exact-selection validation.
+Enable `fleet.respond_to_requests` only for the intended configured instance.
+Discovery remains local. Generated meta subscriptions and MCP projection of raw
+fleet envelopes are disabled; the literal authenticated fleet callback remains
+available only through its existing explicit instance opt-in. Ordinary applications
+can use this provider without GAIA or agentic extensions.
 
-Every rescue block uses `handle_exception` from `Legion::Logging::Helper` with explicit `level`, `handled:`, and `operation:` parameters. Connection failures during `discover_offerings` produce a warn-level log and return an empty array (never raise).
+## Source layout
 
-## Usage
+- `provider.rb`: Ollama endpoints, rendering and NDJSON callback.
+- `translator.rb`: Canonical request, response and chunk translation.
+- `helpers/callable.rb`: native callable parameter and outcome delegation.
+- `helpers/ndjson_stream.rb`: request-owned native framing and EOF validation.
+- `helpers/discovery.rb`: Ollama catalog and evidence extraction.
+- `runners/discovery.rb`: local native lifecycle integration, with inherited hooks.
+- `actors/discovery.rb`: shared discovery actor specialization.
+- `actors/fleet_worker.rb` and `runners/fleet_worker.rb`: native fleet execution.
 
-```ruby
-require 'legion/extensions/llm/ollama'
-
-# Access the module
-Legion::Extensions::Llm::Ollama.discover_instances
-Legion::Extensions::Llm::Ollama.default_settings
-
-# Create a provider instance (usually done by lex-llm routing)
-provider = Legion::Extensions::Llm::Ollama::Provider.new(config:)
-
-# Discover offerings
-provider.discover_offerings(live: true)
-
-# Chat
-result = provider.chat(messages: [...], model: 'llama3', temperature: 0.7)
-
-# Stream chat
-provider.stream_chat(messages: [...], model: 'llama3') do |chunk|
-  print chunk.content
-end
-
-# Embeddings
-embeddings = provider.embed(text: "Hello world", model: 'nomic-embed-text')
-```
-
-## Dependencies
-
-| Gem | Minimum Version | Purpose |
-|-----|----------------|---------|
-| `lex-llm` | `>= 0.4.3` | Base provider contract, routing, fleet responder, registry, credential sources |
-| `legion-transport` | `>= 1.4.14` | Faraday connection management |
-| `legion-json` | — | JSON serialization (`Legion::JSON`) |
-| `legion-logging` | — | Structured logging (`Legion::Logging::Helper`) |
-| `legion-settings` | — | Configuration access |
-| `legion-extensions` | — | Extension framework (`Core`, `Actors::Every`, `Actors::Subscription`) |
+These files live under `lib/legion/extensions/llm/ollama/`. The extension entry
+point is `lib/legion/extensions/llm/ollama.rb`.
 
 ## Development
 
-```bash
-cd /Users/matt.iverson@optum.com/rubymine/legion/extensions-ai/lex-llm-ollama
+Dependencies resolve from RubyGems. Specs keep HTTP and socket boundaries offline.
+Run the complete repository gates:
+
+```sh
 bundle install
-
-# Run specs
-bundle exec rspec
-
-# Lint (auto-correct)
+bundle exec rspec --format json --out tmp/rspec_results.json --format progress --out tmp/rspec_progress.txt
 bundle exec rubocop -A
 ```
 
-Spec count: 52 examples across 7 spec files.
+Runtime dependencies are declared in the gemspec: `lex-llm`, `legion-json`,
+`legion-logging`, `legion-settings` and `legion-transport`. No runtime dependency
+on `legion-llm` is required.
 
 ## License
 

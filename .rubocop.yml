@@ -12,33 +12,27 @@ Metrics/BlockLength:
   Exclude:
     - "*.gemspec"
     - spec/**/*
+# Native wire/stream hooks stay cohesive; complexity checks remain enabled.
 Metrics/MethodLength:
   Enabled: false
 Metrics/ModuleLength:
   Max: 350
+# Preserve the published native provider hook keyword contracts.
 Metrics/ParameterLists:
   Enabled: false
-Metrics/AbcSize:
-  Enabled: false
-Metrics/CyclomaticComplexity:
-  Enabled: false
-Metrics/PerceivedComplexity:
-  Enabled: false
+# Provider and translator each own one complete dialect boundary.
 Metrics/ClassLength:
   Enabled: false
-Lint/DuplicateBranch:
-  Enabled: false
-Lint/UselessConstantScoping:
-  Enabled: false
+# One real boundary scenario verifies correlated output/identity/side effects.
 RSpec/MultipleExpectations:
   Enabled: false
+# Native lifecycle scenarios include setup, invocation, and recovery assertions.
 RSpec/ExampleLength:
   Enabled: false
-RSpec/LeakyConstantDeclaration:
-  Enabled: false
-RSpec/InstanceVariable:
-  Enabled: false
-Style/Documentation:
-  Enabled: false
+# UTF-8 standards references and diagrams are valid project documentation.
 Style/AsciiComments:
   Enabled: false
+
+# Matt requires public module mixins; module_function creates private copies.
+Style/ModuleFunction:
+  EnforcedStyle: extend_self
