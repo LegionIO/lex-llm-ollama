@@ -2,6 +2,7 @@
 
 require 'legion/extensions/llm'
 require 'legion/extensions/llm/ollama/translator'
+require 'legion/extensions/llm/ollama/helpers/ndjson_stream'
 require 'legion/logging/helper'
 require 'legion/settings/helper'
 
@@ -171,33 +172,21 @@ module Legion
                 "stream=#{stream} tools=#{tools.size}"
             end
 
-            {
-              model: model_id,
-              messages: format_messages(messages),
-              stream: stream,
-              think: think_enabled?(thinking),
-              keep_alive: ollama_keep_alive,
-              format: translator.response_format_for(params: params, schema: schema),
-              options: translator.options_for(params),
-              tools: format_tools(tools),
-              tool_choice: tool_choice(tool_prefs)
-            }.compact
+            translator.completion_payload(messages: messages, model: model_id, stream: stream, params: params,
+                                          tools: tools, thinking: thinking, schema: schema,
+                                          keep_alive: ollama_keep_alive, tool_prefs: tool_prefs)
           end
 
-          # Ollama think flag: true only for an enabled Thinking::Config;
-          # absent thinking is an explicit false, never a default-on.
-          def think_enabled?(thinking)
-            thinking ? thinking.enabled? : false
-          end
-
-          # NDJSON streaming (Ollama is not SSE): the one streaming contract —
-          # yield Legion::Extensions::Llm::Canonical::Chunk to the block, end in exactly one done chunk
-          # (or an error chunk before the raise), return the accumulated
-          # Legion::Extensions::Llm::Canonical::Response (05 O5, 08 R2). Chunk assembly is the shared
-          # StreamAccumulator (10 U1), not a per-gem join.
+          # Native Ollama framing must finish after HTTP EOF and before the
+          # canonical response/done boundary. The SSE-oriented SDK has no EOF
+          # hook; its connection, callbacks, accumulator and errors remain owners.
           def stream_response(connection, payload, additional_headers = {}, model: nil, **, &block)
-            response = collect_native_stream(connection: connection, payload: payload, headers: additional_headers,
-                                             model: model, callback: block)
+            log.unknown { "[ollama] action=inference_start operation=stream_chat model=#{payload[:model]}" }
+            response = collect_ndjson_response(connection: connection, payload: payload, headers: additional_headers,
+                                               model: model, block: block)
+            log.unknown do
+              "[ollama] action=inference_complete operation=stream_chat stop_reason=#{response.stop_reason}"
+            end
             done = Legion::Extensions::Llm::Canonical::Chunk.done(
               request_id: nil, usage: response.usage, stop_reason: response.stop_reason
             )
@@ -205,84 +194,30 @@ module Legion
             response
           end
 
-          def collect_native_stream(connection:, payload:, headers:, model:, callback:, **)
+          def collect_ndjson_response(connection:, payload:, headers:, model:, block:, **)
             accumulator = Legion::Extensions::Llm::StreamAccumulator.new
-            log.unknown { "[ollama] action=inference_start operation=stream_chat model=#{payload[:model]}" }
-            consume_native_stream(connection: connection, payload: payload, headers: headers,
-                                  accumulator: accumulator, callback: callback)
-            finish_native_stream(accumulator: accumulator, model: model, callback: callback)
-          rescue StandardError => e
-            handle_exception(e, level: :error, handled: false, operation: 'ollama.stream_chat')
-            callback&.call(Legion::Extensions::Llm::Canonical::Chunk.error_chunk(error: e, request_id: nil))
-            raise
-          end
-
-          def consume_native_stream(connection:, payload:, headers:, accumulator:, callback:, **)
-            buffer = +''
+            on_chunk = build_stream_callback(accumulator, block)
+            callback = handle_stream(&on_chunk)
             connection.post(stream_url, payload) do |request|
               request.headers = headers.merge(request.headers) unless headers.empty?
-              request.options.on_data = ndjson_handler(buffer, accumulator, callback)
+              request.options.on_data = callback
             end
-            tail = buffer.strip
-            emit_ndjson_line(tail, accumulator, callback) unless tail.empty?
-          end
-
-          def finish_native_stream(accumulator:, model:, callback:, **)
-            accumulator.flush_pending_chunk.each { |chunk| callback&.call(chunk) }
-            response = accumulator.to_response(model: model)
-            log.unknown do
-              "[ollama] action=inference_complete operation=stream_chat stop_reason=#{response.stop_reason}"
-            end
-            response
-          end
-
-          def ndjson_handler(buffer, accumulator, block)
-            proc do |chunk_data, _bytes, env|
-              status = env.status
-              next if status.nil?
-
-              if status != 200
-                # Non-200 streaming bodies are the ONE error path: the shared
-                # streaming failure handler raises the typed error (10 U8) —
-                # a non-200 line is never silently skipped.
-                handle_failed_response(chunk_data.to_s, buffer, env)
-                next
-              end
-
-              buffer << chunk_data.to_s
-              drain_ndjson_buffer(buffer, accumulator, block)
-            end
-          end
-
-          def drain_ndjson_buffer(buffer, accumulator, block)
-            last_complete = buffer.rindex("\n")
-            return unless last_complete
-
-            buffer.slice!(..last_complete).each_line do |row|
-              line = row.strip
-              emit_ndjson_line(line, accumulator, block) unless line.empty?
-            end
-          end
-
-          def emit_ndjson_line(line, accumulator, block)
-            parsed = Legion::JSON.load(line)
-            raise Faraday::ParsingError, 'ollama stream frame must be an object' unless parsed.is_a?(Hash)
-
-            log.debug { "[ollama] action=stream_frame terminal=#{parsed[:done] == true} bytes=#{line.bytesize}" }
-            handle_json_error_chunk(line, nil) if parsed.key?(:error)
-            emit_parsed_chunk(parsed, accumulator, block)
-          rescue Legion::JSON::ParseError => e
-            handle_exception(e, level: :warn, handled: false, operation: 'ollama.stream_parse')
+            callback.finish
+            accumulator.flush_pending_chunk.each { |chunk| block&.call(chunk) }
+            accumulator.to_response(model: model)
+          rescue StandardError => e
+            handle_exception(e, level: :error, handled: false, operation: 'ollama.stream_chat')
+            block&.call(Legion::Extensions::Llm::Canonical::Chunk.error_chunk(error: e, request_id: nil))
             raise
           end
 
-          def emit_parsed_chunk(data, accumulator, block)
-            result = build_chunk(data)
-            return unless result
-
-            Array(result).each do |chunk|
-              accumulator.add(chunk).each { |emitted| block&.call(emitted) }
-            end
+          # The native hook returns a request-owned NDJSON framing callback;
+          # inherited handle_stream owns canonical chunk parsing and delivery.
+          def build_on_data_handler(&block)
+            Legion::Extensions::Llm::Ollama::Helpers::NdjsonStream.new(
+              on_frame: block, on_error: method(:handle_json_error_chunk),
+              on_failed_response: method(:handle_failed_response), faraday_v1: faraday_1?
+            )
           end
 
           # One chunk-parse boundary (08 R2): an Ollama NDJSON line is parsed
@@ -293,21 +228,7 @@ module Legion
           end
 
           def format_messages(messages)
-            messages.map do |message|
-              { role: message.role.to_s,
-                content: format_content(message.content) }.merge(translator.message_fields(message: message))
-            end
-          end
-
-          # Canonical content only (08 R2): String | ContentBlock |
-          # Array<ContentBlock> | nil — one render code path. Non-text blocks
-          # (image) ride in the images array, never in the content string.
-          def format_content(content)
-            return content.to_s if content.nil? || content.is_a?(::String)
-
-            Array(content).filter_map do |block|
-              block.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock) && block.text? ? block.text.to_s : nil
-            end.join
+            translator.format_request_messages(messages)
           end
 
           # Ollama image wire: the base64 payloads of the canonical :image
@@ -322,9 +243,7 @@ module Legion
           end
 
           def tool_choice(tool_prefs)
-            return nil unless tool_prefs
-
-            tool_prefs[:choice] || tool_prefs['choice']
+            translator.tool_choice(tool_prefs)
           end
 
           # One response-parse boundary (08 R2): an Ollama /api/chat body is

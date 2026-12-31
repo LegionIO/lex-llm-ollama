@@ -55,6 +55,85 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Helpers::Callable do
     callable&.disconnect
   end
 
+  %i[chat stream_chat].each do |operation|
+    it "uses the native final-response path for #{operation} without a callback" do
+      provider = Legion::Extensions::Llm::Ollama::Provider.new(base_url: 'http://offline.invalid')
+      callable = described_class.new(instance_cfg: {}, provider: provider)
+      body = { message: { content: 'final' }, model: 'explicit-alias', done: true, done_reason: 'stop' }
+      response = instance_double(Faraday::Response, body: body)
+      allow(provider.connection).to receive(:post).and_return(response)
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+
+      result = callable.public_send(operation, messages, model: 'explicit-alias')
+
+      expect(result).to be_a(Legion::Extensions::Llm::Canonical::Response)
+      expect(result.text).to eq('final')
+      expect(provider.connection).to have_received(:post).with('/api/chat', hash_including(model: 'explicit-alias',
+                                                                                           stream: false))
+    ensure
+      callable&.disconnect
+    end
+  end
+
+  it 'preserves native Canonical::Params identity at the real provider boundary' do
+    provider = Legion::Extensions::Llm::Ollama::Provider.new({})
+    callable = described_class.new(instance_cfg: {}, provider: provider)
+    params = Legion::Extensions::Llm::Canonical::Params.build(temperature: 0.3)
+    message = Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')
+    allow(provider).to receive(:chat).and_return(nil)
+
+    callable.chat([message], model: 'example', params: params)
+
+    expect(provider).to have_received(:chat).with([message], model: 'example', params: equal(params))
+  end
+
+  it 'matches the actual SDK outcome classifier for raw and typed provider failures' do
+    provider = Legion::Extensions::Llm::Ollama::Provider.new({})
+    callable = described_class.new(instance_cfg: {}, provider: provider)
+    errors = [Faraday::TimeoutError.new('offline'), Faraday::ConnectionFailed.new('offline')]
+    [429, 503].each do |status|
+      env = Faraday::Env.new(status: status, response_body: '{"error":"unavailable"}')
+      errors << Faraday::ClientError.new(env)
+      errors << Faraday::ServerError.new(env)
+    end
+    [[Legion::Extensions::Llm::RateLimitError, 429], [Legion::Extensions::Llm::ServiceUnavailableError, 503],
+     [Legion::Extensions::Llm::OverloadedError, 529], [Legion::Extensions::Llm::UnauthorizedError, 401],
+     [Legion::Extensions::Llm::ForbiddenError, 403], [Legion::Extensions::Llm::BadRequestError, 400],
+     [Legion::Extensions::Llm::ContextLengthExceededError, 400]].each do |klass, status|
+      errors << klass.new(Faraday::Env.new(status: status), 'offline')
+    end
+    errors << Legion::Extensions::Llm::ModelNotFoundError.new('offline')
+
+    errors.each do |error|
+      expected = provider.normalize_dispatch_error(error: error)
+      actual = callable.normalize_dispatch_error(error: error)
+      expect(actual.kind).to eq(expected.kind)
+      expect(actual.reason).to eq(expected.reason)
+    end
+  end
+
+  it 'propagates the original provider exception object through ordinary public inference' do
+    provider = Legion::Extensions::Llm::Ollama::Provider.new(base_url: 'http://offline.invalid')
+    callable = described_class.new(instance_cfg: {}, provider: provider)
+    error = Legion::Extensions::Llm::ServiceUnavailableError.new(Faraday::Env.new(status: 503), 'offline')
+    allow(provider.connection).to receive(:post).and_raise(error)
+    messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+
+    expect { callable.chat(messages, model: 'example') }.to(raise_error { |raised| expect(raised).to equal(error) })
+  ensure
+    callable&.disconnect
+  end
+
+  it 'preserves programming exceptions rather than normalizing them into routing outcomes' do
+    callable = described_class.new(instance_cfg: {})
+    [ArgumentError, NameError, NoMethodError, TypeError, NotImplementedError].each do |klass|
+      error = klass.new('invalid implementation')
+      expect { callable.normalize_dispatch_error(error: error) }.to(raise_error do |raised|
+        expect(raised).to equal(error)
+      end)
+    end
+  end
+
   [:omitted, nil, 0, 1].each do |retry_limit|
     it "preserves #{retry_limit.inspect} retries and explicit timeouts through the real connection" do
       attempts = 0

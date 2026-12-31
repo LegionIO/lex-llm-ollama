@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.15] - 2026-12-31
+
+### Fixed
+- Delegate callable parameter folding and dispatch outcomes to the native SDK; preserve canonical parameter identity and programming exceptions.
+- Use one Ollama wire projection for both request paths; leave unspecified thinking to the backend and preserve explicit enabled/disabled values.
+- Bind named discovery callables to their registered instance IDs and reuse the native discovery connection for model detail requests.
+- Publish operation support only from actual native capability evidence, keeping missing, failed and malformed evidence unknown instead of inferring support from model names.
+- Retain request-local NDJSON framing and EOF validation using the existing shared connection, canonical callback, accumulator and failure primitives.
+- Remove canonical-shaped backend passthroughs and test actual native responses and frames against independent canonical expectations.
+
+### Dependencies
+- Require lex-llm 0.8.14 for its native CallableParams API; verify against published lex-llm 0.8.20.
+
 ## [0.3.14] - 2026-12-31
 
 ### Fixed

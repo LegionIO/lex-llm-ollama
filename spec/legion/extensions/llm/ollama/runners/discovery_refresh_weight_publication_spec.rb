@@ -61,7 +61,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     allow(described_class).to receive_messages(
       check_health: readiness_result,
       fetch_model_detail_safe: nil,
-      fetch_raw_models: [{ name: model, digest: 'sha256:weight-spec' }]
+      fetch_raw_models: [{ name: model, capabilities: ['completion'], digest: 'sha256:weight-spec' }]
     )
   end
 
@@ -87,7 +87,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     allow(described_class).to receive(:fetch_model_detail_safe).and_return(nil)
     described_class.build_offering_draft(
       model_id: model,
-      model_data: { name: model, digest: 'sha256:weight-spec' },
+      model_data: { name: model, capabilities: ['completion'], digest: 'sha256:weight-spec' },
       instance_cfg: provider_settings[:instances][:alpha],
       instance_key: alpha_key
     )
@@ -391,7 +391,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
       provider_settings[:weight] = 110
       configure_alpha
       allow(described_class).to receive_messages(fetch_model_detail_safe: nil,
-                                                 fetch_raw_models: [{ name: 'qwen3:8b' }])
+                                                 fetch_raw_models: [{ name: 'qwen3:8b', capabilities: ['completion'] }])
       readiness_started = Queue.new
       resume_readiness = Queue.new
       allow(described_class).to receive(:check_health) do
@@ -432,7 +432,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     it 'does not resurrect a tracked state removed while readiness is in flight' do
       configure_alpha
       allow(described_class).to receive_messages(fetch_model_detail_safe: nil,
-                                                 fetch_raw_models: [{ name: 'qwen3:8b' }])
+                                                 fetch_raw_models: [{ name: 'qwen3:8b', capabilities: ['completion'] }])
       readiness_started = Queue.new
       resume_readiness = Queue.new
       allow(described_class).to receive(:check_health) do
@@ -457,7 +457,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
       provider_settings[:weight] = 110
       configure_alpha
       allow(described_class).to receive_messages(fetch_model_detail_safe: nil,
-                                                 fetch_raw_models: [{ name: 'qwen3:8b' }])
+                                                 fetch_raw_models: [{ name: 'qwen3:8b', capabilities: ['completion'] }])
       allow(described_class).to receive(:check_health) do
         provider_settings[:weight] = 120
         healthy

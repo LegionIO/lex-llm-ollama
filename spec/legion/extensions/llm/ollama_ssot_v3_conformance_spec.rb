@@ -22,82 +22,76 @@ require 'legion/extensions/llm/ollama/runners/discovery'
 # actors/discovery.rb + helpers/callable.rb (spec_helper stubs the LegionIO
 # actor runtime before loading ollama)
 
-# ── RecordingOllamaProvider ───────────────────────────────────────────────────
-# Test-local stand-in for the per-instance Ollama::Provider that the
-# PRODUCTION production callable (Ollama::Helpers::Callable) delegates its
-# fleet dispatch ops to. It replaces
-# the I/O boundary (the Provider's HTTP client) so conformance tests run
-# offline; the callable under test is the real production class, and its
-# dispatch methods are the real delegation code.
-class RecordingOllamaProvider
+# The real provider owns canonical enforcement, wire translation, aggregation
+# and outcome normalization. This fixture records entry calls and replaces only
+# its HTTP boundary with literal native Ollama responses.
+class RecordingOllamaProvider < Legion::Extensions::Llm::Ollama::Provider
   attr_reader :calls, :disconnected
 
-  def initialize
+  def initialize(config = { base_url: 'http://offline.invalid' })
+    super
     @calls = []
     @disconnected = false
+    @connection = fixture_connection
   end
 
   def call_count = @calls.size
 
-  # The production Ollama::Provider inherits enforce_canonical_messages!
-  # from the lex-llm base (0.7.7); the production callable's dispatch ops
-  # call it before delegating. Delegate to the real implementation so the callable's
-  # dispatch-boundary enforcement runs production code under test.
-  def enforce_canonical_messages!(messages)
-    base.enforce_canonical_messages!(messages)
-  end
-
-  # 0.8.0 callable contract: messages is the positional canonical Array.
   def chat(messages, model:, **rest)
     record(:chat, messages: messages, model: model, **rest)
-    Legion::Extensions::Llm::Canonical::Response.build(text: 'test response', model: model, stop_reason: :end_turn)
+    super
   end
 
-  def stream_chat(messages, model:, **rest, &blk)
+  def stream_chat(messages, model:, **rest, &)
     record(:stream_chat, messages: messages, model: model, **rest)
-    blk&.call(Legion::Extensions::Llm::Canonical::Chunk.text_delta(delta: 'streamed response', request_id: nil))
-    blk&.call(Legion::Extensions::Llm::Canonical::Chunk.done(request_id: nil))
-    nil
+    super
   end
 
   def embed(text:, model:, **rest)
     record(:embed, text: text, model: model, **rest)
-    { text: text, model: model, embedding: [0.1, 0.2, 0.3] }
+    super
   end
 
   def count_tokens(messages:, model:, **rest)
     record(:count_tokens, messages: messages, model: model, **rest)
-    { token_count: 42, model: model }
+    super
   end
 
   def disconnect
     @disconnected = true
-  end
-
-  def base
-    @base ||= Legion::Extensions::Llm::Ollama::Provider.new({})
+    super
   end
 
   def record(operation, **args)
     @calls << { operation: operation, **args }
   end
-end
 
-# Synthetic error used only for the SSOT v3 contract test that verifies
-# instance isolation. Ollama has no wire-level instance_unavailable dispatch
-# signal (a dead server drops the connection — the :connection_failure
-# down-signal the readiness probe turns into an availability transition);
-# this class exercises the shared contract example with the one outcome kind
-# that performs the global transition.
-class OllamaExplicitServiceGoneSignal < StandardError; end
+  def fixture_connection
+    connection = Object.new
+    connection.define_singleton_method(:post) do |path, payload, &request_block|
+      request = Struct.new(:headers, :options).new({}, Struct.new(:on_data).new(nil))
+      request_block&.call(request)
+      body = if path == '/api/embed'
+               { embeddings: [[0.1, 0.2, 0.3]], model: payload[:model] }
+             else
+               { message: { content: 'test response' }, model: payload[:model], done: true, done_reason: 'stop' }
+             end
+      if request.options.on_data
+        bytes = "#{Legion::JSON.dump(body)}\n"
+        request.options.on_data.call(bytes, bytes.bytesize, Faraday::Env.new(status: 200))
+      end
+      Struct.new(:body).new(body)
+    end
+    connection.define_singleton_method(:close) { true }
+    connection
+  end
+end
 
 # ── OllamaSsotHarness ─────────────────────────────────────────────────────────
 # Harness class for Ollama SSOT v3 conformance testing. Implements the full
 # interface required by the shared conformance examples without touching any
-# external service. build_callable returns the PRODUCTION production
-# callable (Ollama::Helpers::Callable; dispatch ops delegate to an injected
-# RecordingOllamaProvider in place of
-# the real per-instance Provider's HTTP client), and identity/draft building
+# external service. build_callable returns the production callable wrapping an
+# actual Provider subclass with only its HTTP boundary replaced, and identity/draft building
 # delegate to the PRODUCTION methods — the harness duplicates no builder
 # logic (drift would mask production bugs).
 class OllamaSsotHarness
@@ -144,9 +138,12 @@ class OllamaSsotHarness
   end
 
   def build_callable(instance_config:, **)
-    provider = RecordingOllamaProvider.new
+    config = Legion::Extensions::Llm::Ollama.claimable_instance_config(
+      name: instance_config.fetch(:name), config: instance_config
+    )
+    provider = RecordingOllamaProvider.new(config)
     callable = Legion::Extensions::Llm::Ollama::Helpers::Callable.new(
-      instance_cfg: instance_config, logger: @logger, provider: provider
+      instance_cfg: config, logger: @logger, provider: provider
     )
     @provider_by_callable[callable] = provider
     callable
@@ -165,6 +162,7 @@ class OllamaSsotHarness
     )
     data = model_data || {
       name: model_name,
+      capabilities: ['completion'],
       digest: 'sha256:specdigest',
       details: { family: 'qwen3' },
       size: 4_700_000_000
@@ -219,17 +217,8 @@ class OllamaSsotHarness
   end
 
   def normalize_dispatch_error(error:, **)
-    # The synthetic service-gone signal is the contract-test stand-in for the
-    # one outcome that performs the global unavailable transition. Every real
-    # error shape (Llm::*Error from the ErrorMiddleware, raw Faraday transport
-    # errors) is classified by the PRODUCTION callable.
-    if error.is_a?(OllamaExplicitServiceGoneSignal)
-      return Legion::Extensions::Llm::Routing::ProviderOutcome.new(
-        kind: :instance_unavailable, reason: error.message.to_s
-      )
-    end
-
-    build_callable(instance_config: instance_configs.first).normalize_dispatch_error(error: error)
+    Legion::Extensions::Llm::Ollama::Helpers::Callable.new(instance_cfg: instance_configs.first)
+                                                      .normalize_dispatch_error(error: error)
   end
 
   # ── Real Faraday error shapes ──────────────────────────────────────────────
@@ -254,21 +243,8 @@ class OllamaSsotHarness
     Faraday::ClientError.new(env)
   end
 
-  # Ollama emits no explicit flat instance-unavailable dispatch signal; this
-  # synthetic signal exercises the shared contract example that verifies
-  # instance isolation (§8 firewall — connection failures stay request-local).
-  def instance_unavailable_error
-    OllamaExplicitServiceGoneSignal.new(
-      'Synthetic: explicit Ollama service-unavailable (contract test only)'
-    )
-  end
-
   def overloaded_error
-    faraday_server_error(status: 503, body: '{"error": "Server busy"}')
-  end
-
-  def model_not_ready_error
-    faraday_server_error(status: 503, body: '{"error": "model is not loaded"}')
+    Legion::Extensions::Llm::OverloadedError.new(Faraday::Env.new(status: 529), 'Overloaded')
   end
 end
 
@@ -277,8 +253,6 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
   let(:registry) { Legion::Extensions::Llm::Inventory::Registry }
 
   before { registry.reset! }
-
-  it_behaves_like 'an SSOT v3 provider adapter'
 
   # ─── Ollama-specific identity (config name + secondary physical id) ─────────
 
@@ -443,10 +417,10 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
       expect(offering.operation_evidence[:count_tokens].status).to eq(:unknown)
     end
 
-    it 'uses :provider_implementation source for supported/unsupported operations' do
-      %i[chat stream_chat embed image transcribe translate speak moderate].each do |op|
-        expect(offering.operation_evidence[op].source).to eq(:provider_implementation),
-                                                          "expected #{op} source to be :provider_implementation"
+    it 'uses :provider_catalog source for observed operation support' do
+      %i[chat stream_chat embed].each do |op|
+        expect(offering.operation_evidence[op].source).to eq(:provider_catalog),
+                                                          "expected #{op} source to be :provider_catalog"
       end
     end
 
@@ -463,13 +437,14 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
       ssot_harness.build_offering_drafts(
         instance_config: config,
         model_name: 'nomic-embed-text',
-        model_data: { name: 'nomic-embed-text', digest: 'sha256:embeddigest', size: 100_000_000 }
+        model_data: { name: 'nomic-embed-text', capabilities: ['embedding'], digest: 'sha256:embeddigest',
+                      size: 100_000_000 }
       ).first
     end
 
     it 'publishes chat as unsupported so a plain chat request cannot misroute' do
       expect(offering.operation_evidence[:chat].status).to eq(:unsupported)
-      expect(offering.operation_evidence[:chat].source).to eq(:provider_implementation)
+      expect(offering.operation_evidence[:chat].source).to eq(:provider_catalog)
     end
 
     it 'publishes stream_chat as unsupported' do
@@ -642,7 +617,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
       expect(outcome.kind).not_to eq(:instance_unavailable)
     end
 
-    it 'normalizes 503 as overloaded, never as instance_unavailable' do
+    it 'normalizes typed overload through the SDK without instance unavailability' do
       outcome = ssot_harness.normalize_dispatch_error(error: ssot_harness.overloaded_error)
       expect(outcome.kind).to eq(:overloaded)
       expect(outcome.kind).not_to eq(:instance_unavailable)
@@ -652,7 +627,9 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
   # ─── Error isolation (no global poisoning) ──────────────────────────────────
 
   describe 'error isolation (no global poisoning)' do
-    let(:callable) { ssot_harness.build_callable(instance_config: ssot_harness.instance_configs[0]) }
+    let(:callable) do
+      Legion::Extensions::Llm::Ollama::Helpers::Callable.new(instance_cfg: ssot_harness.instance_configs[0])
+    end
 
     def llm_error(klass, status, body)
       env = Faraday::Env.new
@@ -671,15 +648,15 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
       expect(outcome.kind).to eq(:timeout)
     end
 
-    it 'classifies 503 ServerError (real Faraday::Env) as overloaded on the callable' do
-      outcome = callable.normalize_dispatch_error(error: ssot_harness.overloaded_error)
-      expect(outcome.kind).to eq(:overloaded)
+    it 'uses the common classifier for a raw 503 rather than guessing overload' do
+      error = ssot_harness.faraday_server_error(status: 503, body: '{"error": "Server busy"}')
+      expect(callable.normalize_dispatch_error(error: error).kind).to eq(:provider_error)
     end
 
-    it 'classifies 429 ClientError (real Faraday::Env) as rate_limited on the callable' do
+    it 'uses the common classifier for a raw 429 without a typed rate-limit error' do
       error = ssot_harness.faraday_client_error(status: 429, body: '{"error": "rate limit"}')
       outcome = callable.normalize_dispatch_error(error: error)
-      expect(outcome.kind).to eq(:rate_limited)
+      expect(outcome.kind).to eq(:provider_error)
     end
 
     # D17: production dispatch raises Llm::*Error (the ErrorMiddleware
@@ -704,9 +681,10 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
       expect(classify_llm_error(Legion::Extensions::Llm::ModelNotFoundError.new('nope'))).to eq(:model_missing)
     end
 
-    it 'classifies a 5xx model-warmup body (real Faraday::Env) as model_not_ready' do
-      outcome = callable.normalize_dispatch_error(error: ssot_harness.model_not_ready_error)
-      expect(outcome.kind).to eq(:model_not_ready)
+    it 'does not infer model readiness from an unverified error message' do
+      error = ssot_harness.faraday_server_error(status: 503, body: '{"error":"model is not loaded"}')
+      outcome = callable.normalize_dispatch_error(error: error)
+      expect(outcome.kind).to eq(:provider_error)
     end
 
     it 'never returns instance_unavailable from the callable for any server error' do
@@ -919,7 +897,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
   describe 'dispatch boundary regression (2026-08-19)' do
     let(:config) { ssot_harness.instance_configs[0] }
     let(:provider) { Legion::Extensions::Llm::Ollama::Provider.new(config) }
-    let(:callable) { ssot_harness.build_callable(instance_config: config) }
+    let(:callable) { Legion::Extensions::Llm::Ollama::Helpers::Callable.new(instance_cfg: config, provider: provider) }
 
     # The exact shape the dispatch layer delivers: Canonical::Message
     # objects, with the prompt-cache breakpoint riding as a first-class
@@ -971,8 +949,8 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
     it 'rejects plain Hash messages at the dispatch boundary instead of re-canonicalizing them' do
       # The 2026-08-19 defect class: hash messages silently re-canonicalized
       # provider-side masked the bypass. In 0.8.0 the boundary rejects loudly
-      # at both the fleet callable (shared-helper call) and the base funnel
-      # (central enforcement, 08 F2) — no render-seam re-implementation.
+      # through both the fleet callable and direct provider, with central
+      # enforcement in the SDK base funnel (08 F2) — no render-seam re-implementation.
       expect { callable.chat(hash_request, model: 'qwen3:8b') }
         .to raise_error(ArgumentError, /Canonical::Message/)
       expect { provider.chat(hash_request, model: 'qwen3:8b') }

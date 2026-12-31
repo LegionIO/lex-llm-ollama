@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'faraday/adapter/test'
 require 'legion/extensions/llm/inventory/registry'
 require 'legion/extensions/llm/ollama/runners/discovery'
 
@@ -48,7 +49,8 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
   # Boundary stubs: the runner builds its own Faraday connections per
   # probe/fetch, so the probe + model-fetch boundary is stubbed on the
   # runner module (there is no injectable seam at the connection level).
-  def stub_boundaries(readiness_result:, models: [{ name: 'qwen3:8b', digest: 'sha256:specdigest' }], **)
+  def stub_boundaries(readiness_result:,
+                      models: [{ name: 'qwen3:8b', capabilities: ['completion'], digest: 'sha256:specdigest' }], **)
     allow(described_class).to receive_messages(
       check_health: readiness_result,
       fetch_model_detail_safe: nil,
@@ -68,7 +70,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     connection = instance_double(Faraday::Connection)
     response = instance_double(Faraday::Response, status: status, body: Legion::JSON.dump(detail))
     allow(connection).to receive(:post).with('/api/show', Legion::JSON.dump({ model: model })).and_return(response)
-    allow(described_class).to receive(:build_detail_connection).and_return(connection)
+    allow(described_class).to receive(:build_connection).and_return(connection)
   end
 
   def publish_model(detail:, model: 'example:latest', status: 200, model_data: {}, **)
@@ -78,6 +80,61 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
                                                fetch_raw_models: [{ name: model }.merge(model_data)])
     runner.refresh
     registry.snapshot.each_lane.first
+  end
+
+  it 'discovers normal tags through show and preserves each bound non-default provider catalog' do
+    configure_instances(alpha: { endpoint: 'http://alpha.invalid:11434',
+                                 models: { 'vectors:latest' => { weight: 0 } } },
+                        beta: { api_base: 'http://beta.invalid:11434' })
+    details = []
+    stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+      stub.get('/api/tags') do |env|
+        model = env.url.host == 'alpha.invalid' ? 'vectors:latest' : 'embed-chat:latest'
+        [200, { 'content-type' => 'application/json' }, Legion::JSON.dump({ models: [{ name: model }] })]
+      end
+      stub.post('/api/show') do |env|
+        model = Legion::JSON.load(env.body).fetch(:model)
+        details << [env.url.host, model, env.request.timeout, env.request.open_timeout,
+                    env.request_headers['Content-Type']]
+        capabilities = model == 'vectors:latest' ? ['embedding'] : ['completion']
+        [200, { 'content-type' => 'application/json' }, Legion::JSON.dump({ capabilities: capabilities })]
+      end
+    end
+    allow(Faraday).to receive(:new).and_wrap_original do |constructor, *args, **kwargs, &block|
+      connection = constructor.call(*args, **kwargs, &block)
+      connection.adapter(:test, stubs)
+      allow(connection).to receive(:run_request).and_call_original
+      connection
+    end
+    callables = []
+    allow(described_class).to receive(:build_callable).and_wrap_original do |builder, **kwargs|
+      builder.call(**kwargs).tap { |callable| callables << callable }
+    end
+
+    runner.refresh
+
+    expect(registry.snapshot.each_lane.map { |lane| [lane.instance_key.instance_id, lane.model, lane.operation] })
+      .to contain_exactly(['alpha', 'vectors:latest', :embed], ['beta', 'embed-chat:latest', :chat])
+    expect(registry.snapshot.each_lane.find { |lane| lane.model == 'vectors:latest' }.base_weight).to eq(0)
+    expect(details).to contain_exactly(['alpha.invalid', 'vectors:latest', 15, 5, 'application/json'],
+                                       ['beta.invalid', 'embed-chat:latest', 15, 5, 'application/json'])
+    expect(callables.map do |callable|
+      [callable.provider.provider_instance_id, callable.provider.discover_offerings.map(&:model)]
+    end)
+      .to contain_exactly([:alpha, ['vectors:latest']], [:beta, ['embed-chat:latest']])
+    expect(callables.first.provider.discover_offerings(model: 'not-published')).to be_empty
+    expect(callables.first.provider.discover_offerings(instance: 'beta')).to be_empty
+  ensure
+    callables&.each(&:disconnect)
+  end
+
+  it 'keeps missing operation facts unknown regardless of model name' do
+    ['chat:latest', 'embed:latest'].each do |model|
+      expect(publish_model(detail: {}, model: model)).to be_nil
+      draft = described_class.states.fetch('alpha').fetch(:offerings).first
+      expect(draft.operation_evidence.values_at(:chat, :stream_chat, :embed).map(&:status))
+        .to eq(%i[unknown unknown unknown])
+    end
   end
 
   it 'preserves the direct draft helper default tier through the canonical config normalizer' do
@@ -97,7 +154,8 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     allow(connection).to receive(:get).with('/api/tags').and_return(response)
     allow(described_class).to receive_messages(build_connection: connection, check_health: healthy,
                                                fetch_model_detail_safe: nil)
-    allow(response).to receive(:body).and_return(Legion::JSON.dump({ models: [{ name: 'example:latest' }] }))
+    allow(response).to receive(:body).and_return(Legion::JSON.dump({ models: [{ name: 'example:latest',
+                                                                                capabilities: ['completion'] }] }))
     runner.refresh
     expect(registry.snapshot.each_lane.map(&:model)).to eq(['example:latest'])
     allow(response).to receive(:body).and_return(Legion::JSON.dump({}))
@@ -121,14 +179,15 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     end
 
     it 'uses the declared architecture even when another component also reports a width' do
-      detail = { model_info: { 'general.architecture': 'other', 'vision.embedding_length': 768,
+      detail = { capabilities: ['embedding'],
+                 model_info: { 'general.architecture': 'other', 'vision.embedding_length': 768,
                                'other.embedding_length': 384 } }
       expect(publish_model(detail: detail,
                            model: 'example-embed:latest').embedding_dimensions_evidence.value).to eq([384])
     end
 
     it 'preserves an explicit list of supported dimensions' do
-      detail = { embedding_dimensions: [768, 256, 768],
+      detail = { capabilities: ['embedding'], embedding_dimensions: [768, 256, 768],
                  model_info: { 'general.architecture': 'bert', 'bert.embedding_length': 1024 } }
       expect(publish_model(detail: detail,
                            model: 'example-embed:latest').embedding_dimensions_evidence.value).to eq([
@@ -137,13 +196,15 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     end
 
     it 'keeps an invalid width unknown' do
-      detail = { model_info: { 'general.architecture': 'bert', 'bert.embedding_length': 0 } }
+      detail = { capabilities: ['embedding'],
+                 model_info: { 'general.architecture': 'bert', 'bert.embedding_length': 0 } }
       expect(publish_model(detail: detail,
                            model: 'example-embed:latest').embedding_dimensions_evidence.status).to eq(:unknown)
     end
 
     it 'keeps the width unknown when only an auxiliary component provides one' do
-      detail = { model_info: { 'general.architecture': 'bert', 'vision.embedding_length': 768 } }
+      detail = { capabilities: ['embedding'],
+                 model_info: { 'general.architecture': 'bert', 'vision.embedding_length': 768 } }
       expect(publish_model(detail: detail,
                            model: 'example-embed:latest').embedding_dimensions_evidence.status).to eq(:unknown)
     end
@@ -194,19 +255,41 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
       [200, []]
     ].each do |status, detail|
       it "keeps structured_output unknown for unavailable or uninformative detail #{status}: #{detail.inspect}" do
-        lane = publish_model(detail: detail, status: status)
-        expect(lane.capability_evidence[:structured_output]).to have_attributes(status: :unknown,
-                                                                                source: :default_false)
+        publish_model(detail: detail, status: status)
+        draft = described_class.states.fetch('alpha').fetch(:offerings).first
+        expect(draft.capability_evidence[:structured_output]).to have_attributes(status: :unknown,
+                                                                                 source: :default_false)
       end
     end
 
-    [[], nil, false, 'completion', {}].each do |capabilities|
+    [[], nil, false, 'completion', {}, [false], [{}], ['future']].each do |capabilities|
       it "keeps explicitly empty/malformed capability evidence unroutable: #{capabilities.inspect}" do
         expect(publish_model(detail: { capabilities: capabilities })).to be_nil
         draft = described_class.states.fetch('alpha').fetch(:offerings).first
         expect(draft.operation_evidence.values_at(:chat, :embed).map(&:status)).to eq(%i[unknown unknown])
         expect(draft.capability_evidence[:structured_output].status).to eq(:unknown)
       end
+    end
+
+    it 'preserves actual positive entries while partial facts remain unknown' do
+      lane = publish_model(detail: { capabilities: ['completion', false, 'future'] })
+      expect(lane.operation).to eq(:chat)
+      draft = described_class.states.fetch('alpha').fetch(:offerings).first
+      expect(draft.operation_evidence[:embed].status).to eq(:unknown)
+      expect(lane.capability_evidence[:structured_output].status).to eq(:supported)
+    end
+
+    it 'preserves affirmative catalog evidence when detail has no usable operation facts' do
+      [nil, [], [false], ['future']].each do |capabilities|
+        lane = publish_model(detail: { capabilities: capabilities }, model_data: { capabilities: ['completion'] })
+        expect(lane.operation).to eq(:chat)
+        expect(lane.capability_evidence[:structured_output].status).to eq(:unknown)
+      end
+    end
+
+    it 'retains explicit detail denials rather than reactivating a contradictory catalog operation' do
+      publish_model(detail: { capabilities: ['embedding'] }, model_data: { capabilities: ['completion'] })
+      expect(registry.snapshot.each_lane.map(&:operation)).to eq([:embed])
     end
 
     it 'publishes an embedding-only alias from native evidence rather than its name' do
@@ -234,13 +317,15 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     it 'removes positive evidence after failed enrichment and recovers on a later successful pass' do
       detail = { capabilities: ['completion'] }
       expect(publish_model(detail: detail).capability_evidence[:structured_output].status).to eq(:supported)
-      expect(publish_model(detail: detail, status: 503).capability_evidence[:structured_output].status).to eq(:unknown)
+      expect(publish_model(detail: detail, status: 503)).to be_nil
+      draft = described_class.states.fetch('alpha').fetch(:offerings).first
+      expect(draft.capability_evidence[:structured_output].status).to eq(:unknown)
       expect(publish_model(detail: detail).capability_evidence[:structured_output].status).to eq(:supported)
     end
 
     it 'keeps structured_output :unknown when no enrichment detail is available' do
       configure_instances(alpha: { base_url: 'http://127.0.0.1:11435', tier: :direct })
-      stub_boundaries(readiness_result: healthy, models: [{ name: 'qwen3:8b' }])
+      stub_boundaries(readiness_result: healthy, models: [{ name: 'qwen3:8b', capabilities: ['completion'] }])
       runner.refresh
       lane = registry.snapshot.each_lane.first
       evidence = lane.capability_evidence[:structured_output]
@@ -314,7 +399,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
         instance_cfg[:base_url].end_with?('11435') ? healthy : unhealthy
       end
       allow(described_class).to receive_messages(fetch_model_detail_safe: nil,
-                                                 fetch_raw_models: [{ name: 'qwen3:8b' }])
+                                                 fetch_raw_models: [{ name: 'qwen3:8b', capabilities: ['completion'] }])
 
       runner.refresh
 
@@ -359,7 +444,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     before do
       configure_instances(alpha: { base_url: 'http://127.0.0.1:11435', tier: :local })
       allow(described_class).to receive_messages(fetch_model_detail_safe: nil,
-                                                 fetch_raw_models: [{ name: 'qwen3:8b' }])
+                                                 fetch_raw_models: [{ name: 'qwen3:8b', capabilities: ['completion'] }])
     end
 
     it 'activates the instance on a later tick once readiness passes' do
@@ -431,8 +516,9 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     it 'replaces the snapshot when the model set actually changes' do
       allow(described_class).to receive_messages(check_health: healthy, fetch_model_detail_safe: nil)
       allow(described_class).to receive(:fetch_raw_models)
-        .and_return([{ name: 'qwen3:8b' }],
-                    [{ name: 'qwen3:8b' }, { name: 'llama3.1:8b' }])
+        .and_return([{ name: 'qwen3:8b', capabilities: ['completion'] }],
+                    [{ name: 'qwen3:8b', capabilities: ['completion'] },
+                     { name: 'llama3.1:8b', capabilities: ['completion'] }])
 
       runner.refresh # initial activate with one model
       runner.refresh # tick: second model appears → replace
@@ -475,7 +561,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     before do
       configure_instances(alpha: { base_url: 'http://127.0.0.1:11435', tier: :local })
       allow(described_class).to receive_messages(fetch_model_detail_safe: nil,
-                                                 fetch_raw_models: [{ name: 'qwen3:8b' }])
+                                                 fetch_raw_models: [{ name: 'qwen3:8b', capabilities: ['completion'] }])
     end
 
     it 'writes the 5-key health shape plus capabilities after each registry commit' do
@@ -553,7 +639,8 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     def d16_instance_key = key_for('alpha', physical_id: '127.0.0.1:11435')
 
     it 'propagates programming errors instead of publishing an empty offering set' do
-      allow(described_class).to receive(:fetch_raw_models).and_return([{ name: 'qwen3:8b' }])
+      allow(described_class).to receive(:fetch_raw_models).and_return([{ name: 'qwen3:8b',
+                                                                         capabilities: ['completion'] }])
       allow(described_class).to receive(:build_offering_draft).and_raise(NameError, 'unresolved constant')
 
       expect do

@@ -92,7 +92,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama do
       allow(runner).to receive(:fetch_model_detail_safe).and_return(nil)
       draft = runner.build_offering_draft(
         model_id: 'qwen3.6:27b',
-        model_data: { name: 'qwen3.6:27b', digest: 'sha256:specdigest' },
+        model_data: { name: 'qwen3.6:27b', capabilities: ['completion'], digest: 'sha256:specdigest' },
         instance_cfg: { base_url: 'http://127.0.0.1:11435', tier: tier },
         instance_key: key
       )

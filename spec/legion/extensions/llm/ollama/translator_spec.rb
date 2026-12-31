@@ -1,12 +1,50 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require_relative '../../../../fixtures/ollama_wire'
 require 'legion/extensions/llm/ollama/translator'
 
 RSpec.describe Legion::Extensions::Llm::Ollama::Translator do
   subject(:translator) { described_class.new }
 
-  it_behaves_like 'a canonical provider translator', described_class
+  describe 'native wire responses and independent canonical expectations' do
+    OllamaWireFixtures::CASES.reject { |name, _| name.include?('streaming') }.each do |name, fixture|
+      it "preserves all canonical fields for #{name}" do
+        response = translator.parse_response(fixture.fetch(:wire))
+        expected = Legion::Extensions::Llm::Canonical::Response.from_hash(fixture.fetch(:expected))
+        expect(response).to be_a(Legion::Extensions::Llm::Canonical::Response)
+        expect(response.to_h).to eq(expected.to_h)
+      end
+    end
+  end
+
+  describe 'native wire frames and independent canonical expectations' do
+    OllamaWireFixtures::CASES.select { |name, _| name.include?('streaming') }.each do |name, fixture|
+      it "preserves all canonical fields for #{name}" do
+        chunks = fixture.fetch(:wire).flat_map { |frame| Array(translator.parse_chunk(frame)) }
+        expected = fixture.fetch(:expected).fetch(:chunks).map do |fields|
+          Legion::Extensions::Llm::Canonical::Chunk.from_hash(fields)
+        end
+        expect(chunks).to all(be_a(Legion::Extensions::Llm::Canonical::Chunk))
+        expect(chunks.map(&:to_h)).to eq(expected.map(&:to_h))
+      end
+    end
+  end
+
+  { 'text' => 'simple_text', 'thinking' => 'thinking' }.each do |stream_name, response_name|
+    it "matches accumulated native #{stream_name} chunks with the native non-streaming response" do
+      frames = OllamaWireFixtures::CASES.fetch("canonical_streaming_#{stream_name}_chunks").fetch(:wire)
+      wire = OllamaWireFixtures::CASES.fetch("canonical_#{response_name}_response").fetch(:wire)
+      accumulator = Legion::Extensions::Llm::StreamAccumulator.new
+      frames.flat_map { |frame| Array(translator.parse_chunk(frame)) }.each { |chunk| accumulator.add(chunk) }
+      response = translator.parse_response(wire)
+      aggregate = accumulator.to_response(model: 'example')
+      expect(aggregate.text).to eq(response.text)
+      expect(aggregate.thinking&.to_h).to eq(response.thinking&.to_h)
+      expect(aggregate.usage.to_h).to eq(response.usage.to_h)
+      expect(aggregate.stop_reason).to eq(response.stop_reason)
+    end
+  end
 
   describe '#render_request thinking config' do
     let(:base_request_hash) do
@@ -38,6 +76,29 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Translator do
       wire = translator.render_request(request)
 
       expect(wire).not_to have_key(:think)
+    end
+  end
+
+  [nil, false, true].each do |enabled|
+    it "uses one native projection for both request hooks with thinking #{enabled.inspect}" do
+      thinking = if enabled.nil?
+                   nil
+                 else
+                   Legion::Extensions::Llm::Canonical::Thinking::Config.build(enabled: enabled)
+                 end
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hello')]
+      params = Legion::Extensions::Llm::Canonical::Params.build(temperature: 0.2)
+      request = Legion::Extensions::Llm::Canonical::Request.build(messages: messages, params: params,
+                                                                  thinking: thinking, metadata: { model: 'alias' })
+      provider = Legion::Extensions::Llm::Ollama::Provider.new({})
+      direct = provider.render_payload(messages, model: 'alias', stream: false, params: params, tools: {},
+                                                 thinking: thinking, schema: nil, tool_prefs: nil)
+      expect(direct).to eq(translator.render_request(request))
+      if enabled.nil?
+        expect(direct).not_to have_key(:think)
+      else
+        expect(direct[:think]).to be(enabled)
+      end
     end
   end
 

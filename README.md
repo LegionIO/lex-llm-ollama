@@ -1,7 +1,7 @@
 # lex-llm-ollama
 
 Ollama provider adapter for LegionIO. Requires Ruby 3.4 or later and
-`lex-llm >= 0.8.0`. The optional `legion-llm` host owns higher-level routing;
+`lex-llm >= 0.8.14`. The optional `legion-llm` host owns higher-level routing;
 this gem owns Ollama request translation, NDJSON parsing and provider discovery.
 
 ## Installation
@@ -16,7 +16,7 @@ Load the extension with `require 'legion/extensions/llm/ollama'`.
 | `chat` | `POST /api/chat` | `Legion::Extensions::Llm::Canonical::Response` |
 | `stream_chat` | `POST /api/chat` | Canonical chunks, then the accumulated Canonical response |
 | `embed` | `POST /api/embed` | Hash containing `text`, `model`, `embedding` and available usage |
-| `list_models` | `GET /api/tags` | Shared provider model catalog |
+| `discover_offerings` | Activated registry snapshot | Published offerings for the configured instance |
 | `list_running_models` | `GET /api/ps` | Running model hashes |
 | `show_model`, `fetch_model_detail` | `POST /api/show` | Native details or normalized context/capability details |
 | `pull_model` | `POST /api/pull` | Native pull response |
@@ -26,6 +26,10 @@ Single canonical images and image arrays retain the admitted base64 data in nati
 a raw schema or the canonical `json_schema` envelope; both rendering paths send
 the raw JSON Schema in Ollama's `format` field. `json_object` maps to `"json"` and
 `text` omits the field. Tools and thinking use the shared Canonical contracts.
+Both request paths use the same native wire projection. Unspecified thinking omits
+`think` and leaves the backend default intact; explicit disabled/enabled thinking
+sends `false`/`true`. Earlier direct-provider releases sent `think: false` for an
+unspecified value, so clients requiring thinking off must now request it explicitly.
 
 ```ruby
 require 'legion/extensions/llm/ollama'
@@ -46,14 +50,19 @@ embedding = provider.embed(text: 'Hello', model: 'example-embed:latest')
 provider.disconnect
 ```
 
-Streaming retains Ollama's NDJSON protocol, tool and thinking chunks, shared
+With a callback, `stream_chat` uses Ollama's NDJSON protocol. Without a callback,
+the native funnel returns one JSON completion as a Canonical response; Fleet v3
+uses that final-response contract. Streaming retains, tool and thinking chunks, shared
 response accumulation, usage, one terminal done chunk, and typed failures.
 Assistant tool-call history and named results are preserved on subsequent turns.
 All tool calls in a native frame remain distinct, including repeated function
 names; a final frame is consumed even without a trailing newline. Malformed JSON
 lines raise through native exception handling instead of producing partial success. Native error frames raise
 through the shared provider failure path and emit an error chunk without a
-successful terminal chunk.
+successful terminal chunk. The provider finishes each request’s NDJSON framing at
+HTTP completion before returning the canonical aggregate and terminal chunk.
+The shared SDK owns the connection, canonical callbacks, accumulation and typed
+failure mapping; no additional SDK version or EOF hook is required.
 
 ## Retries and unsupported options
 
@@ -68,8 +77,8 @@ until their execution owner establishes that contract.
 
 ## Discovery and configuration
 
-Only operator-configured instances are discovered. Discovery does not scan ports
-or create fallback instances. Endpoint aliases `endpoint`, `api_base` and
+Discovery reads instances present in the native settings tree, including a merged
+`instances.default`. It does not scan ports or create entries from endpoint fallbacks. Endpoint aliases `endpoint`, `api_base` and
 `ollama_api_base` normalize to `base_url`.
 
 ```yaml
@@ -91,16 +100,20 @@ Its non-runner discovery helper publishes per-model operation and capability
 evidence through the existing shared registry lifecycle. Malformed catalogs keep
 the last snapshot; an explicit empty models array removes the published lanes.
 Native completion and embedding facts are independent of the model alias and
-can publish both operations. The existing name fallback applies only when no
-native capability list is present. Explicitly empty or malformed lists remain
-unknown and publish no eligible operation.
+can publish both operations. Missing, explicitly empty or malformed capability
+lists remain unknown and publish no supported operation. Model names and operator
+permissions never establish backend support. Older servers that omit capabilities
+from both tags and successful show responses therefore publish no operation lanes;
+explicit standalone calls with a model remain available.
 
 Structured output requires successful model detail explicitly declaring completion
 capability. Embedding-only detail declares it unsupported regardless of the model
 name; otherwise, failed or uninformative detail leaves it unknown. A later refresh
 can restore supported evidence. Embedding widths use explicit supported dimensions
 or the model's declared architecture, excluding auxiliary component widths.
-Offering reads use the activated registry snapshot without a live request.
+Offering reads use the activated registry snapshot for the exact configured
+instance ID without a live request. A zero-weight lane remains visible in that
+catalog; selection eligibility belongs to the shared routing owner.
 
 Fleet execution uses `Actor::FleetWorker`, `Runners::FleetWorker` and the shared
 responder with its existing policy, identity and exact-selection validation.
@@ -114,7 +127,8 @@ can use this provider without GAIA or agentic extensions.
 
 - `provider.rb`: Ollama endpoints, rendering and NDJSON callback.
 - `translator.rb`: Canonical request, response and chunk translation.
-- `helpers/callable.rb`: registry callable dispatch and outcome classification.
+- `helpers/callable.rb`: native callable parameter and outcome delegation.
+- `helpers/ndjson_stream.rb`: request-owned native framing and EOF validation.
 - `helpers/discovery.rb`: Ollama catalog and evidence extraction.
 - `runners/discovery.rb`: local native lifecycle integration, with inherited hooks.
 - `actors/discovery.rb`: shared discovery actor specialization.

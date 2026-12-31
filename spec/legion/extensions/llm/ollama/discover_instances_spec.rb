@@ -32,6 +32,15 @@ RSpec.describe Legion::Extensions::Llm::Ollama, '.discover_instances' do
     expect(discover[:beta][:base_url]).to eq('http://beta:11434')
   end
 
+  it 'binds the exact registered outer name without deriving or accepting a second identity' do
+    stub_settings(primary: { endpoint: 'http://shared:11434', instance_id: 'different' },
+                  secondary: { endpoint: 'http://shared:11434' })
+
+    expect(discover[:primary][:instance_id]).to eq('primary')
+    expect(discover[:secondary][:instance_id]).to eq('secondary')
+    expect(discover.values.map { |config| config[:base_url] }.uniq).to eq(['http://shared:11434'])
+  end
+
   it 'includes the default template in configured discovery' do
     stub_settings(default: synthetic_default)
 

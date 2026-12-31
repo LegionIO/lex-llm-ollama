@@ -62,10 +62,30 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
     provider&.disconnect
   end
 
+  it 'retains central model deny enforcement before ordinary public HTTP inference' do
+    provider = described_class.new(base_url: 'http://offline.invalid', model_blacklist: ['inactive'])
+    allow(provider.connection).to receive(:post)
+    messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+
+    expect { provider.chat(messages, model: 'inactive') }.to raise_error(Legion::Extensions::Llm::ModelNotAllowedError)
+    expect(provider.connection).not_to have_received(:post)
+  ensure
+    provider&.disconnect
+  end
+
+  it 'retains native canonical validation on the count operation without a second callable check' do
+    callable = Legion::Extensions::Llm::Ollama::Helpers::Callable.new(instance_cfg: {})
+    expect { callable.count_tokens(messages: [{ role: :user, content: 'hi' }], model: 'example') }
+      .to raise_error(ArgumentError, /Canonical::Message/)
+  ensure
+    callable&.disconnect
+  end
+
   it 'retains no explicit owned private implementation methods and accepts additive keyword context' do
     owners = [described_class, Legion::Extensions::Llm::Ollama::Translator,
               Legion::Extensions::Llm::Ollama::Helpers::Callable,
               Legion::Extensions::Llm::Ollama::Helpers::Discovery,
+              Legion::Extensions::Llm::Ollama::Helpers::NdjsonStream,
               Legion::Extensions::Llm::Ollama.singleton_class,
               Legion::Extensions::Llm::Ollama::Runners::FleetWorker.singleton_class,
               Legion::Extensions::Llm::Ollama::Provider::Capabilities.singleton_class]

@@ -26,12 +26,11 @@ module Legion
           module Discovery
             include Legion::Logging::Helper
 
-            def refresh(**)
-              log.info { '[ollama][discovery] action=refresh_start' }
-              result = super()
-              log.info { '[ollama][discovery] action=refresh_complete' }
-              result
-            end
+            # Native Ollama capability labels. Unknown future labels cannot
+            # establish an operation denial; recognized positive facts survive.
+            NATIVE_CAPABILITIES = %w[
+              completion tools insert vision embedding thinking image audio decision speech
+            ].freeze
 
             # ── Ollama instance config / connection ───────────────────────────
 
@@ -135,9 +134,12 @@ module Legion
             # body-parse failure degrades that model's evidence to :unknown
             # without failing the discovery. Programming errors propagate.
             def fetch_model_detail_safe(model_name:, instance_cfg:, **)
-              conn = build_detail_connection(base_url: catalog_base_url(instance_cfg: instance_cfg))
+              conn = build_connection(base_url: catalog_base_url(instance_cfg: instance_cfg),
+                                      instance_cfg: instance_cfg, timeout: 15, open_timeout: 5)
               log.debug { "[ollama][discovery] action=model_detail_start model=#{model_name}" }
-              response = conn.post('/api/show', Legion::JSON.dump({ model: model_name }))
+              response = conn.post('/api/show', Legion::JSON.dump({ model: model_name })) do |request|
+                request.headers['Content-Type'] = 'application/json'
+              end
               parse_model_detail(body: model_detail_body(response: response))
             rescue Faraday::Error, Legion::JSON::ParseError => e
               handle_exception(e, level: :warn, operation: 'ollama.runner.discovery.fetch_model_detail',
@@ -155,16 +157,6 @@ module Legion
               raise Faraday::Error, 'ollama /api/show returned an error' if body.key?(:error)
 
               body
-            end
-
-            def build_detail_connection(base_url:, **)
-              Faraday.new(url: base_url) do |f|
-                f.options.timeout = 15
-                f.options.open_timeout = 5
-                f.headers['Accept'] = 'application/json'
-                f.headers['Content-Type'] = 'application/json'
-                f.adapter Faraday.default_adapter
-              end
             end
 
             def parse_model_detail(body:, **)
@@ -218,8 +210,7 @@ module Legion
             end
 
             # Native operation facts remain independent, including dual models.
-            # Missing-list compatibility is resolved before evidence construction;
-            # explicit empty or malformed lists remain unknown.
+            # Missing, empty and malformed native lists remain unknown.
             def build_operation_evidence(embed_supported:, chat_supported: !embed_supported,
                                          source: :provider_implementation, **)
               now = Time.now.freeze
@@ -258,7 +249,7 @@ module Legion
               )
               if support[:embed]
                 evidence[:embedding] =
-                  cap_evidence(capability: :embedding, status: :supported, source: :provider_implementation)
+                  cap_evidence(capability: :embedding, status: :supported, source: support[:source])
               end
               evidence
             end
@@ -314,7 +305,7 @@ module Legion
             def resolve_structured_output_evidence(model_name:, model_data:, detail:, **)
               support = model_operation_support(model_name: model_name, model_data: model_data, detail: detail)
               capabilities = detail&.[](:capabilities)
-              status = if capabilities.is_a?(Array) && capabilities.map(&:to_s).include?('completion')
+              status = if capabilities.is_a?(Array) && capabilities.intersect?(['completion', :completion])
                          :supported
                        elsif support[:chat] == false
                          :unsupported
@@ -331,39 +322,37 @@ module Legion
               value ? :supported : :unsupported
             end
 
-            # Native capability facts take precedence over legacy name hints.
-            # Preserve the prior fallback only when no native list is available.
-            def model_operation_support(model_name:, model_data:, detail:, **)
-              capabilities, present = native_model_capabilities(model_data: model_data, detail: detail)
-              if present
-                unless capabilities.is_a?(Array) && !capabilities.empty?
-                  return { chat: nil, embed: nil,
-                           source: :default_false }
-                end
-
-                names = capabilities.map(&:to_s)
-                return { chat: names.include?('completion'), embed: names.include?('embedding'),
-                         source: :provider_catalog }
-              end
-
-              embedding = embedding_model?(model_name: model_name, model_data: model_data)
-              { chat: !embedding, embed: embedding, source: :provider_implementation }
-            end
-
-            def native_model_capabilities(model_data:, detail:, **)
+            # Only native catalog/detail facts establish model operations. Names
+            # and configured permissions do not establish backend support.
+            def model_operation_support(model_data:, detail:, **)
+              support = { chat: nil, embed: nil, source: :default_false }
+              operations = %i[chat embed]
               [detail, model_data].compact.each do |data|
-                next unless data.key?(:capabilities) || data.key?('capabilities')
-
-                return [data[:capabilities] || data['capabilities'], true]
+                capabilities = data.key?(:capabilities) ? data[:capabilities] : data['capabilities']
+                facts = operation_support_from_capabilities(capabilities: capabilities)
+                operations.each { |operation| support[operation] = facts[operation] if support[operation].nil? }
               end
-              [nil, false]
+              support[:source] = :provider_catalog unless support.values_at(:chat, :embed).all?(&:nil?)
+              support
             end
 
-            def embedding_model?(model_name:, model_data:, **)
-              caps = model_data[:capabilities] || model_data['capabilities']
-              return true if caps.is_a?(Array) && (caps.include?('embedding') || caps.include?(:embedding))
+            def operation_support_from_capabilities(capabilities:, **)
+              unknown = { chat: nil, embed: nil }
+              return unknown unless capabilities.is_a?(Array) && !capabilities.empty?
 
-              model_name.to_s.match?(/embed/i)
+              names = native_capability_names(capabilities: capabilities)
+              absent = complete_operation_evidence?(capabilities: capabilities, names: names) ? false : nil
+              { chat: names.include?('completion') || absent,
+                embed: names.include?('embedding') || absent }
+            end
+
+            def native_capability_names(capabilities:, **)
+              capabilities.filter_map { |value| value.to_s if value.is_a?(String) || value.is_a?(Symbol) }
+            end
+
+            def complete_operation_evidence?(capabilities:, names:, **)
+              names.length == capabilities.length && names.intersect?(%w[completion embedding]) &&
+                (names - NATIVE_CAPABILITIES).empty?
             end
 
             def build_context_evidence(detail:, **)

@@ -69,13 +69,34 @@ module Legion
           end
 
           def request_payload(request:, **)
-            payload = { model: request.metadata&.dig(:model), messages: format_messages(request),
-                        stream: request.stream }
-            payload[:tools] = format_tools(request.tools) unless request.tools.empty?
-            apply_options(payload, request.params)
-            apply_thinking_config(payload, request)
-            payload[:format] = response_format_for(params: request.params)
-            payload.compact
+            completion_payload(messages: request.messages, model: request.metadata&.dig(:model),
+                               stream: request.stream, params: request.params, tools: request.tools,
+                               thinking: request.thinking, system: request.system)
+          end
+
+          # Both native request hooks project canonical values directly through
+          # this dialect owner. No intermediate Canonical request is rebuilt.
+          def completion_payload(messages:, model:, stream:, params:, tools:, thinking:, system: nil,
+                                 schema: nil, keep_alive: nil, tool_prefs: nil, **)
+            native_messages = format_request_messages(messages)
+            native_messages.unshift({ role: 'system', content: system.strip }) unless system.to_s.strip.empty?
+            {
+              model: model,
+              messages: messages_for(messages: messages, system: system),
+              stream: stream,
+              think: thinking&.enabled?,
+              keep_alive: keep_alive,
+              format: response_format_for(params: params, schema: schema),
+              options: options_for(params),
+              tools: format_tools(tools),
+              tool_choice: tool_choice(tool_prefs)
+            }.compact
+          end
+
+          def tool_choice(tool_prefs)
+            return nil unless tool_prefs
+
+            tool_prefs[:choice] || tool_prefs['choice']
           end
 
           # Parse an Ollama /api/chat completion response into a Legion::Extensions::Llm::Canonical::Response.
@@ -84,7 +105,6 @@ module Legion
 
             data = wire.transform_keys(&:to_sym)
             return canonical_error_response(data) if data.key?(:error)
-            return Legion::Extensions::Llm::Canonical::Response.from_hash(data) if canonical_response?(data)
 
             response_from_native(data: data)
           rescue StandardError => e
@@ -114,8 +134,10 @@ module Legion
             data = normalize_chunk_input(raw)
             return nil if data.nil?
 
-            # Handle canonical-form chunks (from conformance fixtures)
-            return handle_canonical_chunk(data) if data['type'] || data[:type]
+            if data.key?(:error)
+              return Legion::Extensions::Llm::Canonical::Chunk.error_chunk(error: data[:error],
+                                                                           request_id: data[:request_id])
+            end
 
             parse_ollama_chunk(data)
           rescue StandardError => e
@@ -202,13 +224,13 @@ module Legion
           # -- Message formatting --
 
           def format_messages(request)
-            messages = format_request_messages(request.messages)
+            messages_for(messages: request.messages, system: request.system)
+          end
 
-            if request.system.to_s.strip.empty?
-              messages
-            else
-              [{ role: 'system', content: request.system.strip }] + messages
-            end
+          def messages_for(messages:, system: nil, **)
+            native_messages = format_request_messages(messages)
+            native_messages.unshift({ role: 'system', content: system.strip }) unless system.to_s.strip.empty?
+            native_messages
           end
 
           def format_request_messages(messages)
@@ -298,28 +320,7 @@ module Legion
             end
           end
 
-          # -- Parameter mapping (G18) --
-
-          def apply_options(payload, params)
-            return unless params.is_a?(Legion::Extensions::Llm::Canonical::Params)
-
-            options = options_for(params)
-            payload[:options] = options unless options.empty?
-          end
-
-          # -- Thinking configuration --
-
-          def apply_thinking_config(payload, request)
-            return unless request.thinking.is_a?(Legion::Extensions::Llm::Canonical::Thinking::Config)
-
-            payload[:think] = request.thinking.enabled?
-          end
-
           # -- Response parsing --
-
-          def canonical_response?(wire)
-            wire.key?(:text) || wire.key?(:stop_reason)
-          end
 
           def canonical_error_response(wire)
             body = wire.is_a?(Hash) ? wire.transform_keys(&:to_sym) : {}
@@ -384,10 +385,6 @@ module Legion
 
             data = raw.is_a?(Hash) ? raw : parse_json_safely(raw)
             data&.transform_keys(&:to_sym)
-          end
-
-          def handle_canonical_chunk(data)
-            Legion::Extensions::Llm::Canonical::Chunk.from_hash(data)
           end
 
           def parse_ollama_chunk(data)

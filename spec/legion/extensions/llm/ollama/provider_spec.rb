@@ -18,10 +18,6 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
     "#{Legion::JSON.dump(obj)}\n"
   end
 
-  def drain(buffer, accumulator, block = nil)
-    provider.send(:drain_ndjson_buffer, buffer, accumulator, block)
-  end
-
   def build_chunk(data)
     provider.send(:build_chunk, data)
   end
@@ -84,51 +80,59 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
   end
 
   # -----------------------------------------------------------------------
-  # NDJSON streaming parser — drain_ndjson_buffer (feeds the shared accumulator)
+  # NDJSON request framing under the inherited canonical stream callback.
   # -----------------------------------------------------------------------
-  describe '#drain_ndjson_buffer' do
-    let(:accumulator) { Legion::Extensions::Llm::StreamAccumulator.new }
+  describe '#build_on_data_handler' do
     let(:emitted) { [] }
-    let(:block) { proc { |chunk| emitted << chunk } }
+    let(:handler) { provider.send(:handle_stream) { |chunk| emitted << chunk } }
 
-    it 'emits a Canonical::Chunk per complete NDJSON line and empties the buffer' do
-      buf = ndjson('message' => { 'content' => 'hello' })
-      drain(buf, accumulator, block)
-      expect(emitted).to all(be_a(Legion::Extensions::Llm::Canonical::Chunk))
-      expect(emitted.map(&:delta)).to eq(['hello'])
-      expect(buf).to be_empty
+    def feed(handler, bytes)
+      handler.call(bytes, bytes.bytesize, Faraday::Env.new(status: 200))
     end
 
-    it 'emits each chunk to the block in order' do
-      buf = ndjson('message' => { 'content' => 'a' }) + ndjson('message' => { 'content' => 'b' })
-      drain(buf, accumulator, block)
+    it 'emits complete native lines as canonical chunks in order' do
+      feed(handler, ndjson(message: { content: 'a' }) + ndjson(message: { content: 'b' }))
+      expect(emitted).to all(be_a(Legion::Extensions::Llm::Canonical::Chunk))
       expect(emitted.map(&:delta)).to eq(%w[a b])
     end
 
-    context 'with a split input buffer' do
-      let(:buf) { +'{"message":{"con' }
-
-      it 'holds the partial line and yields nothing' do
-        drain(buf, accumulator, block)
-        expect(emitted).to be_empty
-      end
-
-      it 'emits the line once the rest arrives' do
-        drain(buf, accumulator, block)
-        buf << %(tent":"world"}}\n)
-        drain(buf, accumulator, block)
-        expect(emitted.map(&:delta)).to eq(['world'])
-      end
+    it 'retains the native Faraday 1 callback shape through the shared handler' do
+      frames = []
+      callback = Legion::Extensions::Llm::Ollama::Helpers::NdjsonStream.new(
+        on_frame: frames.method(:push), on_error: provider.method(:handle_json_error_chunk),
+        on_failed_response: provider.method(:handle_failed_response), faraday_v1: true
+      )
+      bytes = ndjson(message: { content: 'legacy callback' })
+      callback.call(bytes, bytes.bytesize)
+      expect(frames).to eq([{ message: { content: 'legacy callback' } }])
     end
 
-    it 'skips blank lines without dropping valid native data' do
-      buf = "\n\n#{ndjson('message' => { 'content' => 'valid' })}"
-      drain(buf, accumulator, block)
+    it 'holds a partial line until the remaining bytes arrive' do
+      feed(handler, '{"message":{"con')
+      expect(emitted).to be_empty
+      feed(handler, %(tent":"world"}}\n))
+      expect(emitted.map(&:delta)).to eq(['world'])
+    end
+
+    it 'keeps framing state independent for interleaved requests on the same provider' do
+      other = []
+      other_handler = provider.send(:handle_stream) { |chunk| other << chunk }
+      feed(handler, '{"message":{"content":"fir')
+      feed(other_handler, ndjson(message: { content: 'second' }))
+      feed(handler, 'st"}}')
+      handler.finish
+      other_handler.finish
+      expect(emitted.map(&:delta)).to eq(['first'])
+      expect(other.map(&:delta)).to eq(['second'])
+    end
+
+    it 'skips blank lines without dropping native data' do
+      feed(handler, "\n\n#{ndjson(message: { content: 'valid' })}")
       expect(emitted.map(&:delta)).to eq(['valid'])
     end
 
-    it 'raises the existing parse error instead of hiding a malformed complete frame' do
-      expect { drain(+"not json\n", accumulator, block) }.to raise_error(Legion::JSON::ParseError)
+    it 'raises the existing parse error for malformed complete frames' do
+      expect { feed(handler, "not json\n") }.to raise_error(Legion::JSON::ParseError)
     end
   end
 
@@ -248,6 +252,18 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
       expect(response.usage.output_tokens).to eq(4)
       expect(chunks.count(&:done?)).to eq(1)
       expect(chunks.last).to be_done
+    end
+
+    it 'raises for a truncated final frame before successful terminal publication' do
+      frames = [ndjson(message: { content: 'partial' }), '{"message":']
+      provider.instance_variable_set(:@connection, fake_streaming_connection(frames))
+      chunks = []
+      messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+      expect do
+        provider.stream_chat(messages, model: 'example') { |chunk| chunks << chunk }
+      end.to raise_error(Legion::JSON::ParseError)
+      expect(chunks.count(&:error?)).to eq(1)
+      expect(chunks).not_to include(be_done)
     end
 
     it 'does not emit a second terminal signal when the done callback itself raises' do
@@ -379,10 +395,10 @@ final answer')
       expect(payload[:options]).to eq(temperature: 0.2, num_predict: 1024)
     end
 
-    it 'renders an empty options hash and think: false when no params or thinking are set' do
+    it 'renders empty options and leaves unspecified thinking to the backend' do
       payload = render([user_message])
       expect(payload[:options]).to eq({})
-      expect(payload[:think]).to be(false)
+      expect(payload).not_to have_key(:think)
     end
 
     it 'renders think: true for an enabled Thinking::Config' do

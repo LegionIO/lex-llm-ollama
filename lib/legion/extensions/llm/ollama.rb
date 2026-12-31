@@ -86,7 +86,7 @@ module Legion
             return nil
           end
 
-          normalized.merge(capabilities: {}, provider_capabilities: { streaming: true })
+          normalized.merge(instance_id: name.to_s, capabilities: {}, provider_capabilities: { streaming: true })
         end
 
         # Compatibility comparison for the extension's own registered instance
