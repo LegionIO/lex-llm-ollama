@@ -1,9 +1,31 @@
 # Changelog
 
+## [0.3.11] - 2026-12-31
+
+### Fixed
+- Reject the unsupported `submit_once` callable option before inference, preserving ordinary configured connection retries.
+- Preserve canonical schema rendering, discovery evidence, and native exception reporting against published shared LLM dependencies.
+
+### Development
+- Resolve shared LLM dependencies from RubyGems and keep provider specs offline.
+
 ## [0.3.10] - 2026-12-28
 
 ### Fixed
-- Send canonical structured-output schemas as the Ollama chat `format` and carry single-submission policy as a transport option, not a model parameter.
+- Send canonical structured-output schemas as the Ollama chat `format`.
+
+## [0.3.9] - 2026-12-19
+
+### Fixed
+- Publish the native embedding width from the model architecture in Ollama’s `/api/show` response so the router can select models for dimension-constrained requests. Preserve explicit supported dimension lists.
+
+## [0.3.8] - 2026-12-18
+
+### Dependencies
+- Require `legion-logging` 1.5.0 or later for native exception reporting in standalone and hosted use.
+
+### Fixed
+- Keep discovery and provider specs offline even when an Ollama daemon is running on a fixture port.
 
 ## [0.3.7] - 2025-08-25
 

@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
-require 'json'
-
+require 'legion/json'
 require 'legion/extensions/llm/routing/provider_outcome'
 require 'legion/extensions/llm/ollama/provider'
 
@@ -17,26 +16,27 @@ module Legion
           # and Routing::ProviderOutcome. Dispatch errors propagate untouched so
           # normalize_dispatch_error can classify them.
           class Callable
+            include Legion::Logging::Helper
+
             # Keys the base Provider exposes as named kwargs for the completion
             # operations. Anything else the fleet passes (sampling scalars,
             # `temperature` — a Canonical::Params member, 05 O4) is folded into
             # Canonical::Params at the dispatch boundary.
-            COMPLETION_NAMED_KEYS = %i[tools schema thinking tool_prefs headers submit_once].freeze
+            COMPLETION_NAMED_KEYS = %i[tools schema thinking tool_prefs headers].freeze
             EMBED_NAMED_KEYS = %i[dimensions headers].freeze
 
-            def initialize(instance_cfg:, logger:, provider: nil)
+            def initialize(instance_cfg:, provider: nil, **)
               @instance_cfg = instance_cfg
-              @logger = logger
               @provider = provider
               @disconnected = false
             end
 
             def disconnected? = @disconnected
 
-            def disconnect
+            def disconnect(**)
               @disconnected = true
               @provider&.disconnect
-              @logger.debug { '[ollama][callable] disconnected' }
+              log.debug { '[ollama][callable] disconnected' }
             end
 
             # Fleet and SelectionDispatch pass model as a RAW STRING (the
@@ -75,7 +75,7 @@ module Legion
               provider.count_tokens(messages: messages, model: model, params: params)
             end
 
-            def normalize_dispatch_error(error:)
+            def normalize_dispatch_error(error:, **)
               Legion::Extensions::Llm::Routing::ProviderOutcome.new(
                 kind: classify_dispatch_error(error: error),
                 reason: dispatch_reason(error)
@@ -89,6 +89,10 @@ module Legion
             end
 
             def split_fleet_kwargs(rest, named_keys)
+              if rest.key?(:submit_once)
+                raise ArgumentError, 'submit_once is not supported; configure max_retries on the provider connection'
+              end
+
               named = rest.slice(*named_keys)
               extra = rest.reject { |key, _| named.key?(key) }
               params = (extra.delete(:params) || {}).to_h.merge(extra)
@@ -143,7 +147,7 @@ module Legion
               body = response.respond_to?(:body) ? response.body : (response[:body] if response.respond_to?(:[]))
               return body if body.is_a?(String)
 
-              body && ::JSON.generate(body)
+              body && Legion::JSON.dump(body)
             end
 
             def dispatch_status(error)

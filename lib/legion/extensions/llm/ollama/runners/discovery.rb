@@ -136,15 +136,29 @@ module Legion
               end
             end
 
-            def parse_model_detail(body:)
+            def parse_model_detail(body:, **)
               ctx = extract_context_window_from_detail(body: body)
-              caps = body[:capabilities] || body['capabilities']
-              dims = body[:embedding_dimensions] || body['embedding_dimensions']
+              caps = body[:capabilities]
               {
                 context_window: ctx,
                 capabilities: caps.is_a?(Array) ? caps : nil,
-                embedding_dimensions: dims.is_a?(Array) ? dims : nil
+                embedding_dimensions: embedding_dimensions_from_detail(body: body)
               }.compact
+            end
+
+            def embedding_dimensions_from_detail(body:, **)
+              dimensions = body[:embedding_dimensions]
+              return dimensions if dimensions.is_a?(Array) && !dimensions.empty?
+
+              # /api/show can also describe auxiliary components. Use the model's own architecture.
+              info = body[:model_info]
+              return unless info.is_a?(Hash)
+
+              architecture = info[:'general.architecture']
+              return unless architecture.is_a?(String) && !architecture.empty?
+
+              width = info[:"#{architecture}.embedding_length"]
+              [width] if width.is_a?(Integer) && width.positive?
             end
 
             def extract_context_window_from_detail(body:)

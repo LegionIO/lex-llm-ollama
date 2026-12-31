@@ -71,10 +71,10 @@ module Legion
             payload.compact
           end
 
-          # Parse an Ollama /api/chat completion response into a Canonical::Response.
+          # Parse an Ollama /api/chat completion response into a Legion::Extensions::Llm::Canonical::Response.
           def parse_response(wire)
             return canonical_error_response(wire) unless wire.is_a?(Hash)
-            return Canonical::Response.from_hash(wire) if canonical_response?(wire)
+            return Legion::Extensions::Llm::Canonical::Response.from_hash(wire) if canonical_response?(wire)
 
             message = wire[:message] || wire['message'] || {}
             content = message[:content] || message['content'] || ''
@@ -83,7 +83,7 @@ module Legion
             done_reason = wire[:done_reason] || wire['done_reason']
             done = wire[:done] || wire['done']
 
-            extraction = Responses::ThinkingExtractor.extract(
+            extraction = Legion::Extensions::Llm::Responses::ThinkingExtractor.extract(
               content,
               metadata: thinking_metadata(message)
             )
@@ -93,12 +93,12 @@ module Legion
             tool_calls = parse_tool_calls(tool_calls_raw)
             stop_reason = map_stop_reason(done_reason, done)
 
-            usage = Canonical::Usage.from_hash({
-                                                 input_tokens: wire[:prompt_eval_count] || wire['prompt_eval_count'],
-                                                 output_tokens: wire[:eval_count] || wire['eval_count']
-                                               })
+            usage = Legion::Extensions::Llm::Canonical::Usage.build(
+              input_tokens: wire[:prompt_eval_count] || wire['prompt_eval_count'],
+              output_tokens: wire[:eval_count] || wire['eval_count']
+            )
 
-            Canonical::Response.build(
+            Legion::Extensions::Llm::Canonical::Response.build(
               text: text.to_s,
               thinking: thinking,
               tool_calls: tool_calls,
@@ -112,7 +112,7 @@ module Legion
             raise
           end
 
-          # Parse a single NDJSON chunk into a Canonical::Chunk or nil.
+          # Parse a single NDJSON chunk into a Legion::Extensions::Llm::Canonical::Chunk or nil.
           def parse_chunk(raw)
             return nil if raw.nil?
 
@@ -147,7 +147,7 @@ module Legion
           # (03 O03a): render_request and the provider's render_payload seam
           # both run through this — no second key table in the gem.
           def options_for(params)
-            return {} unless params.is_a?(Canonical::Params)
+            return {} unless params.is_a?(Legion::Extensions::Llm::Canonical::Params)
 
             options = {}
             SUPPORTED_PARAMS.each do |param_key|
@@ -168,7 +168,7 @@ module Legion
 
           # Ollama accepts the JSON Schema itself, not the canonical named
           # json_schema envelope. Both render boundaries use this mapping.
-          def response_format_for(params:, schema: nil)
+          def response_format_for(params:, schema: nil, **)
             format = schema || (params.response_format if params.is_a?(Legion::Extensions::Llm::Canonical::Params))
             format = format.to_h if format && !format.is_a?(Hash) && format.respond_to?(:to_h)
             return format unless format.is_a?(Hash)
@@ -224,7 +224,7 @@ module Legion
             case content
             when Array
               extract_text_from_blocks(content)
-            when Canonical::ContentBlock
+            when Legion::Extensions::Llm::Canonical::ContentBlock
               content.text? ? content.text.to_s : content.to_s
             else
               content.to_s
@@ -234,7 +234,7 @@ module Legion
           def extract_text_from_blocks(blocks)
             parts = blocks.filter_map do |block|
               case block
-              when Canonical::ContentBlock
+              when Legion::Extensions::Llm::Canonical::ContentBlock
                 format_content_block_text(block)
               when Hash
                 block_hash = block.transform_keys(&:to_sym)
@@ -261,7 +261,7 @@ module Legion
             return [] unless content.is_a?(Array)
 
             content.filter_map do |block|
-              next unless block.is_a?(Canonical::ContentBlock) && block.type == :image
+              next unless block.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock) && block.type == :image
 
               block.data
             end
@@ -273,7 +273,7 @@ module Legion
             return nil if tools.to_h.empty?
 
             tools.to_h.values.map do |tool|
-              tool_hash = if tool.is_a?(Canonical::ToolDefinition)
+              tool_hash = if tool.is_a?(Legion::Extensions::Llm::Canonical::ToolDefinition)
                             { name: tool.name, description: tool.description, parameters: tool.parameters }
                           elsif tool.is_a?(Hash)
                             tool.transform_keys(&:to_sym)
@@ -301,7 +301,7 @@ module Legion
           # -- Parameter mapping (G18) --
 
           def apply_options(payload, params)
-            return unless params.is_a?(Canonical::Params)
+            return unless params.is_a?(Legion::Extensions::Llm::Canonical::Params)
 
             options = options_for(params)
             payload[:options] = options unless options.empty?
@@ -310,7 +310,7 @@ module Legion
           # -- Thinking configuration --
 
           def apply_thinking_config(payload, request)
-            return unless request.thinking.is_a?(Canonical::Thinking::Config)
+            return unless request.thinking.is_a?(Legion::Extensions::Llm::Canonical::Thinking::Config)
 
             payload[:think] = request.thinking.enabled?
           end
@@ -326,10 +326,10 @@ module Legion
             error_info = body['error'] || body[:error] ||
                          { type: 'parse_error', message: 'Failed to parse response' }
 
-            Canonical::Response.build(
+            Legion::Extensions::Llm::Canonical::Response.build(
               text: '',
               tool_calls: [],
-              usage: Canonical::Usage.from_hash(body['usage'] || body[:usage] || {}),
+              usage: Legion::Extensions::Llm::Canonical::Usage.from_hash(body['usage'] || body[:usage] || {}),
               stop_reason: :error,
               model: body['model'] || body[:model],
               metadata: { error: error_info }
@@ -346,7 +346,8 @@ module Legion
           def build_canonical_thinking(extraction)
             return nil unless extraction.thinking || extraction.signature
 
-            Canonical::Thinking.build(content: extraction.thinking, signature: extraction.signature)
+            Legion::Extensions::Llm::Canonical::Thinking.build(content: extraction.thinking,
+                                                               signature: extraction.signature)
           end
 
           def parse_tool_calls(tool_calls_raw)
@@ -361,7 +362,7 @@ module Legion
               id = call[:id] || call['id'] || name
               args = parse_tool_arguments(function[:arguments] || function['arguments'])
 
-              Canonical::ToolCall.build(
+              Legion::Extensions::Llm::Canonical::ToolCall.build(
                 id: id.to_s,
                 name: name.to_s,
                 arguments: args,
@@ -376,7 +377,7 @@ module Legion
           def parse_tool_arguments(arguments)
             return arguments if arguments.is_a?(::Hash)
 
-            Responses::ToolArguments.parse!(arguments)
+            Legion::Extensions::Llm::Responses::ToolArguments.parse!(arguments)
           end
 
           def map_stop_reason(done_reason, done = nil)
@@ -397,10 +398,7 @@ module Legion
 
           def handle_canonical_chunk(data)
             normalized = data.is_a?(Hash) && data.keys.first.is_a?(Symbol) ? data : data.transform_keys(&:to_sym)
-            Canonical::Chunk.from_hash(normalized)
-          rescue StandardError => e
-            log.debug { "[llm][ollama-translator] action=canonical_chunk_parse_error error=#{e.message}" }
-            nil
+            Legion::Extensions::Llm::Canonical::Chunk.from_hash(normalized)
           end
 
           def parse_ollama_chunk(data)
@@ -422,7 +420,7 @@ module Legion
             # Thinking delta
             thinking_content = message[:thinking] || message['thinking']
             unless thinking_content.to_s.empty?
-              return Canonical::Chunk.thinking_delta(
+              return Legion::Extensions::Llm::Canonical::Chunk.thinking_delta(
                 delta: thinking_content.to_s,
                 request_id: request_id,
                 stop_reason: chunk_stop_reason,
@@ -433,7 +431,7 @@ module Legion
             # Text delta — emit content even on done chunks (Ollama's final chunk may carry text)
             content = message[:content] || message['content']
             unless content.to_s.empty?
-              return Canonical::Chunk.text_delta(
+              return Legion::Extensions::Llm::Canonical::Chunk.text_delta(
                 delta: content.to_s,
                 request_id: request_id,
                 stop_reason: chunk_stop_reason,
@@ -448,14 +446,16 @@ module Legion
           end
 
           def build_chunk_usage(data)
-            Canonical::Usage.from_hash({
-                                         input_tokens: data[:prompt_eval_count] || data['prompt_eval_count'],
-                                         output_tokens: data[:eval_count] || data['eval_count']
-                                       })
+            Legion::Extensions::Llm::Canonical::Usage.from_hash(
+              {
+                input_tokens: data[:prompt_eval_count] || data['prompt_eval_count'],
+                output_tokens: data[:eval_count] || data['eval_count']
+              }
+            )
           end
 
           def build_done_chunk(data, done_reason, request_id)
-            Canonical::Chunk.done(
+            Legion::Extensions::Llm::Canonical::Chunk.done(
               request_id: request_id,
               usage: build_chunk_usage(data),
               stop_reason: map_stop_reason(done_reason, true)
@@ -475,9 +475,9 @@ module Legion
             function = function.transform_keys(&:to_sym) if function.is_a?(Hash)
 
             arguments = function[:arguments] || function['arguments']
-            arguments = Legion::JSON.generate(arguments) if arguments.is_a?(::Hash)
+            arguments = Legion::JSON.dump(arguments) if arguments.is_a?(::Hash)
 
-            Canonical::Chunk.tool_call_delta(
+            Legion::Extensions::Llm::Canonical::Chunk.tool_call_delta(
               tool_call: {
                 id: first_call[:id] || first_call['id'],
                 name: function[:name] || function['name'],
@@ -497,7 +497,7 @@ module Legion
 
             Legion::JSON.load(raw)
           rescue Legion::JSON::ParseError => e
-            log.debug { "[llm][ollama-translator] action=json_parse_error error=#{e.message}" }
+            handle_exception(e, level: :warn, operation: 'ollama.translator.parse_json')
             nil
           end
         end

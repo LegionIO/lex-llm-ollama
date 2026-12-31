@@ -6,8 +6,6 @@ require 'legion/extensions/llm/ollama/translator'
 RSpec.describe Legion::Extensions::Llm::Ollama::Translator do
   subject(:translator) { described_class.new }
 
-  let(:canonical) { Legion::Extensions::Llm::Canonical }
-
   it_behaves_like 'a canonical provider translator', described_class
 
   describe '#render_request thinking config' do
@@ -20,23 +18,23 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Translator do
     end
 
     it 'emits think: true when Thinking::Config is enabled' do
-      thinking = canonical::Thinking::Config.build(enabled: true, effort: 'medium')
-      request = canonical::Request.from_hash(base_request_hash.merge(thinking: thinking.to_h))
+      thinking = Legion::Extensions::Llm::Canonical::Thinking::Config.build(enabled: true, effort: 'medium')
+      request = Legion::Extensions::Llm::Canonical::Request.from_hash(base_request_hash.merge(thinking: thinking.to_h))
       wire = translator.render_request(request)
 
       expect(wire[:think]).to be(true)
     end
 
     it 'emits think: false when Thinking::Config is disabled' do
-      thinking = canonical::Thinking::Config.build(enabled: false)
-      request = canonical::Request.from_hash(base_request_hash.merge(thinking: thinking.to_h))
+      thinking = Legion::Extensions::Llm::Canonical::Thinking::Config.build(enabled: false)
+      request = Legion::Extensions::Llm::Canonical::Request.from_hash(base_request_hash.merge(thinking: thinking.to_h))
       wire = translator.render_request(request)
 
       expect(wire[:think]).to be(false)
     end
 
     it 'omits think key when no thinking config is set' do
-      request = canonical::Request.from_hash(base_request_hash)
+      request = Legion::Extensions::Llm::Canonical::Request.from_hash(base_request_hash)
       wire = translator.render_request(request)
 
       expect(wire).not_to have_key(:think)
@@ -45,7 +43,7 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Translator do
 
   describe '#options_for' do
     it 'does not reference max_thinking_tokens on Canonical::Params' do
-      params = canonical::Params.build(temperature: 0.5)
+      params = Legion::Extensions::Llm::Canonical::Params.build(temperature: 0.5)
       expect(params).not_to respond_to(:max_thinking_tokens)
 
       # Should not raise NoMethodError
@@ -70,15 +68,15 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Translator do
           schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] }
         }
       }
-      params = canonical::Params.build(response_format: schema)
-      request = canonical::Request.from_hash(base_request_hash.merge(params: params.to_h))
+      params = Legion::Extensions::Llm::Canonical::Params.build(response_format: schema)
+      request = Legion::Extensions::Llm::Canonical::Request.from_hash(base_request_hash.merge(params: params.to_h))
       wire = translator.render_request(request)
 
       expect(wire[:format]).to eq(type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'])
     end
 
     it 'omits the format key when no response_format is present' do
-      request = canonical::Request.from_hash(base_request_hash)
+      request = Legion::Extensions::Llm::Canonical::Request.from_hash(base_request_hash)
       wire = translator.render_request(request)
 
       expect(wire).not_to have_key(:format)
@@ -113,14 +111,14 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Translator do
     end
 
     it 'reads response_format from Canonical::Params when no schema kwarg is given' do
-      params = canonical::Params.build(
+      params = Legion::Extensions::Llm::Canonical::Params.build(
         response_format: { type: 'json_schema', json_schema: { schema: { type: 'object' } } }
       )
       expect(translator.response_format_for(params: params)).to eq(type: 'object')
     end
 
     it 'prefers the explicit schema kwarg over Params response_format' do
-      params = canonical::Params.build(response_format: { type: 'json_object' })
+      params = Legion::Extensions::Llm::Canonical::Params.build(response_format: { type: 'json_object' })
       explicit = { type: 'object', properties: {} }
       expect(translator.response_format_for(params: params, schema: explicit)).to eq(explicit)
     end

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/llm'
+require 'legion/extensions/llm/ollama/translator'
 require 'legion/logging/helper'
 
 module Legion
@@ -35,11 +36,11 @@ module Legion
           end
 
           def settings
-            Ollama.default_settings
+            Legion::Extensions::Llm::Ollama.default_settings
           end
 
           def translator
-            @translator ||= Translator.new(config: config)
+            @translator ||= Legion::Extensions::Llm::Ollama::Translator.new(config: config)
           end
 
           def api_base
@@ -59,24 +60,24 @@ module Legion
           def pull_url = '/api/pull'
           def version_url = '/api/version'
 
-          def list_running_models
+          def list_running_models(**)
             log.debug { "ollama provider listing running models endpoint=#{api_base}#{running_models_url}" }
             connection.get(running_models_url).body.fetch('models', [])
-          rescue StandardError => e
+          rescue Faraday::Error, Legion::Extensions::Llm::Error, Legion::JSON::ParseError, Timeout::Error => e
             handle_exception(e, level: :error, handled: true, operation: 'ollama.list_running_models')
             []
           end
 
-          def readiness(live: false)
+          def readiness(live: false, **)
             log.debug { "ollama provider checking readiness live=#{live} endpoint=#{api_base}" }
-            super
+            super(live: live)
           end
 
           def show_model(model)
             log.debug { "ollama provider fetching model details model=#{model}" }
             connection.post(show_model_url, { model: model }).body
-          rescue StandardError => e
-            handle_exception(e, level: :error, handled: true, operation: 'ollama.show_model')
+          rescue Faraday::Error, Legion::Extensions::Llm::Error, Legion::JSON::ParseError, Timeout::Error => e
+            handle_exception(e, level: :error, handled: false, operation: 'ollama.show_model')
             raise
           end
 
@@ -84,7 +85,7 @@ module Legion
             raw = show_model(model_name)
             context_window = extract_context_window(raw)
             { context_window: context_window, capabilities: extract_capabilities(raw) }.compact
-          rescue StandardError => e
+          rescue Faraday::Error, Legion::Extensions::Llm::Error, Legion::JSON::ParseError, Timeout::Error => e
             handle_exception(e, level: :warn, handled: true, operation: 'ollama.fetch_model_detail',
                                 model: model_name)
             nil
@@ -94,8 +95,8 @@ module Legion
             log.debug { "ollama provider pulling model=#{model} stream=#{stream}" }
             log.info { "pulling model #{model} stream=#{stream}" }
             connection.post(pull_url, { model: model, stream: stream }).body
-          rescue StandardError => e
-            handle_exception(e, level: :error, handled: true, operation: 'ollama.pull_model')
+          rescue Faraday::Error, Legion::Extensions::Llm::Error, Legion::JSON::ParseError, Timeout::Error => e
+            handle_exception(e, level: :error, handled: false, operation: 'ollama.pull_model')
             raise
           end
 
@@ -163,12 +164,12 @@ module Legion
           end
 
           # NDJSON streaming (Ollama is not SSE): the one streaming contract —
-          # yield Canonical::Chunk to the block, end in exactly one done chunk
+          # yield Legion::Extensions::Llm::Canonical::Chunk to the block, end in exactly one done chunk
           # (or an error chunk before the raise), return the accumulated
-          # Canonical::Response (05 O5, 08 R2). Chunk assembly is the shared
+          # Legion::Extensions::Llm::Canonical::Response (05 O5, 08 R2). Chunk assembly is the shared
           # StreamAccumulator (10 U1), not a per-gem join.
           def stream_response(connection, payload, additional_headers = {}, model: nil, &block)
-            accumulator = StreamAccumulator.new
+            accumulator = Legion::Extensions::Llm::StreamAccumulator.new
             buffer = +''
 
             begin
@@ -177,7 +178,7 @@ module Legion
                 req.options.on_data = ndjson_handler(buffer, accumulator, block)
               end
             rescue StandardError => e
-              block&.call(Canonical::Chunk.error_chunk(error: e, request_id: nil))
+              block&.call(Legion::Extensions::Llm::Canonical::Chunk.error_chunk(error: e, request_id: nil))
               raise
             end
 
@@ -185,14 +186,16 @@ module Legion
 
             response = accumulator.to_response(model:)
             log.debug { "ollama stream completed text_length=#{response.text.to_s.length}" }
-            done = Canonical::Chunk.done(request_id: nil, usage: response.usage, stop_reason: response.stop_reason)
+            done = Legion::Extensions::Llm::Canonical::Chunk.done(
+              request_id: nil, usage: response.usage, stop_reason: response.stop_reason
+            )
             block&.call(done)
             response
           end
 
           def ndjson_handler(buffer, accumulator, block)
             proc do |chunk_data, _bytes, env|
-              status = env.respond_to?(:status) ? env.status : nil
+              status = env.status
               next if status.nil?
 
               if status != 200
@@ -209,16 +212,17 @@ module Legion
           end
 
           def drain_ndjson_buffer(buffer, accumulator, block)
-            while (idx = buffer.index("\n"))
-              line = buffer.slice!(0..idx).strip
-              next if line.empty?
+            last_complete = buffer.rindex("\n")
+            return unless last_complete
 
-              emit_ndjson_line(line, accumulator, block)
+            buffer.slice!(..last_complete).each_line do |row|
+              line = row.strip
+              emit_ndjson_line(line, accumulator, block) unless line.empty?
             end
           end
 
           def emit_ndjson_line(line, accumulator, block)
-            parsed = Legion::JSON.parse(line, symbolize_names: false)
+            parsed = Legion::JSON.load(line)
             return unless parsed.is_a?(Hash)
 
             emit_parsed_chunk(parsed, accumulator, block)
@@ -236,7 +240,7 @@ module Legion
           end
 
           # One chunk-parse boundary (08 R2): an Ollama NDJSON line is parsed
-          # to a Canonical::Chunk by the translator dialect edge; the
+          # to a Legion::Extensions::Llm::Canonical::Chunk by the translator dialect edge; the
           # accumulator owns assembly, this boundary owns the type.
           def build_chunk(data)
             translator.parse_chunk(data)
@@ -260,7 +264,7 @@ module Legion
             return content.to_s if content.nil? || content.is_a?(::String)
 
             Array(content).filter_map do |block|
-              block.is_a?(Canonical::ContentBlock) && block.text? ? block.text.to_s : nil
+              block.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock) && block.text? ? block.text.to_s : nil
             end.join
           end
 
@@ -270,14 +274,16 @@ module Legion
             return [] unless content.is_a?(::Array)
 
             content.filter_map do |block|
-              block.is_a?(Canonical::ContentBlock) && block.type == :image ? block.data : nil
+              block.is_a?(Legion::Extensions::Llm::Canonical::ContentBlock) && block.type == :image ? block.data : nil
             end
           end
 
           def format_tools(tools)
             return nil if tools.empty?
 
-            tool_names = tools.values.filter_map { |tool| Legion::Extensions::Llm::Canonical::ToolSchema.tool_name(tool) }
+            tool_names = tools.values.filter_map do |tool|
+              Legion::Extensions::Llm::Canonical::ToolSchema.tool_name(tool)
+            end
             log.debug { "ollama provider formatting tools count=#{tools.size} names=#{tool_names.join(',')}" }
 
             tools.values.map do |tool|
@@ -299,7 +305,7 @@ module Legion
           end
 
           # One response-parse boundary (08 R2): an Ollama /api/chat body is
-          # parsed to a Canonical::Response by the translator dialect edge.
+          # parsed to a Legion::Extensions::Llm::Canonical::Response by the translator dialect edge.
           def parse_completion_response(response)
             translator.parse_response(response.body)
           end
@@ -332,7 +338,7 @@ module Legion
           end
 
           # 05 §3 documented artifact: { text:, model:, embedding:
-          # Array<Float>, usage: Canonical::Usage }.
+          # Array<Float>, usage: Legion::Extensions::Llm::Canonical::Usage }.
           def parse_embedding_response(response, model:, text:)
             body = response.body
             vectors = if body.key?('embedding')
@@ -345,8 +351,8 @@ module Legion
 
             vector_count = vectors.respond_to?(:size) ? vectors.size : 0
             log.debug { "ollama provider parsed embedding response model=#{model} vector_count=#{vector_count}" }
-            prompt_eval_count = body['prompt_eval_count']
-            usage = prompt_eval_count ? Canonical::Usage.build(input_tokens: prompt_eval_count) : nil
+            input_tokens = body['prompt_eval_count']
+            usage = Legion::Extensions::Llm::Canonical::Usage.build(input_tokens: input_tokens) if input_tokens
 
             {
               text: text,

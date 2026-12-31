@@ -2,7 +2,11 @@
 
 require 'bundler/setup'
 require 'logger'
+require 'net/http'
+require 'socket'
+require 'legion/settings'
 
+Legion::Settings.loader ||= Legion::Settings::Loader.new
 require 'legion/extensions/llm'
 
 # Stub the LegionIO host-runtime pieces that are not available in the provider
@@ -105,3 +109,17 @@ Legion::Logging.setup(
   include_pid: false,
   color: false
 )
+
+RSpec.configure do |config|
+  # A developer can have a live Ollama daemon on the fixture ports. Keep
+  # discovery, reachability probes and provider tests offline by default.
+  config.before do
+    allow(Socket).to receive(:tcp).and_raise(Errno::ECONNREFUSED)
+    allow(Net::HTTP).to receive(:new).and_raise(Errno::ECONNREFUSED)
+    allow(Faraday).to receive(:new).and_wrap_original do |constructor, *args, **kwargs, &block|
+      connection = constructor.call(*args, **kwargs, &block)
+      allow(connection).to receive(:run_request).and_raise(Faraday::ConnectionFailed, 'offline test boundary')
+      connection
+    end
+  end
+end

@@ -64,6 +64,60 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Runners::Discovery do
     registry.snapshot.each_instance.map { |record| record.instance_key.instance_id }
   end
 
+  describe 'embedding dimensions from /api/show' do
+    def publish_model(detail:, model: 'example-embed:latest', **)
+      configure_instances(alpha: { base_url: 'http://127.0.0.1:11435', tier: :direct })
+      connection = instance_double(Faraday::Connection)
+      response = instance_double(Faraday::Response, status: 200, body: Legion::JSON.dump(detail))
+      allow(connection).to receive(:post).with('/api/show', Legion::JSON.dump({ model: model })).and_return(response)
+      allow(described_class).to receive_messages(check_health: healthy, fetch_raw_models: [{ name: model }],
+                                                 build_detail_connection: connection)
+      runner.refresh
+      registry.snapshot.each_lane.first
+    end
+
+    it 'publishes the native embedding width separately from the context length' do
+      detail = { capabilities: ['embedding'],
+                 model_info: { 'general.architecture': 'bert', 'bert.context_length': 512,
+                               'bert.embedding_length': 1024 } }
+      lane = publish_model(detail: detail)
+      expect(lane.operation).to eq(:embed)
+      expect(lane.context_evidence.value).to eq(512)
+      expect(lane.embedding_dimensions_evidence).to have_attributes(status: :known, value: [1024],
+                                                                    source: :provider_catalog)
+    end
+
+    it 'uses the declared architecture even when another component also reports a width' do
+      detail = { model_info: { 'general.architecture': 'other', 'vision.embedding_length': 768,
+                               'other.embedding_length': 384 } }
+      expect(publish_model(detail: detail).embedding_dimensions_evidence.value).to eq([384])
+    end
+
+    it 'preserves an explicit list of supported dimensions' do
+      detail = { embedding_dimensions: [768, 256, 768],
+                 model_info: { 'general.architecture': 'bert', 'bert.embedding_length': 1024 } }
+      expect(publish_model(detail: detail).embedding_dimensions_evidence.value).to eq([256, 768])
+    end
+
+    it 'keeps an invalid width unknown' do
+      detail = { model_info: { 'general.architecture': 'bert', 'bert.embedding_length': 0 } }
+      expect(publish_model(detail: detail).embedding_dimensions_evidence.status).to eq(:unknown)
+    end
+
+    it 'keeps the width unknown when only an auxiliary component provides one' do
+      detail = { model_info: { 'general.architecture': 'bert', 'vision.embedding_length': 768 } }
+      expect(publish_model(detail: detail).embedding_dimensions_evidence.status).to eq(:unknown)
+    end
+
+    it 'keeps chat model hidden sizes out of embedding discovery' do
+      detail = { capabilities: ['completion'],
+                 model_info: { 'general.architecture': 'example', 'example.embedding_length': 4096 } }
+      lane = publish_model(model: 'chat:latest', detail: detail)
+      expect(lane.operation).not_to eq(:embed)
+      expect(lane.embedding_dimensions_evidence.status).to eq(:unknown)
+    end
+  end
+
   describe 'structured_output capability evidence' do
     def publish_model(detail:, model: 'example:latest', **)
       configure_instances(alpha: { base_url: 'http://127.0.0.1:11435', tier: :direct })
