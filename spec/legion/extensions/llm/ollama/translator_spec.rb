@@ -41,6 +41,22 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Translator do
     end
   end
 
+  it 'renders canonical assistant tool history and the matching named result' do
+    call = Legion::Extensions::Llm::Canonical::ToolCall.build(id: 'call_1', name: 'lookup', arguments: { q: 'one' })
+    messages = [
+      Legion::Extensions::Llm::Canonical::Message.build(role: :assistant, tool_calls: [call]),
+      Legion::Extensions::Llm::Canonical::Message.build(role: :tool, name: 'lookup',
+                                                        tool_call_id: 'call_1', content: 'found')
+    ]
+    request = Legion::Extensions::Llm::Canonical::Request.build(messages: messages)
+    expected = [
+      { role: 'assistant', content: '',
+        tool_calls: [{ id: 'call_1', function: { name: 'lookup', arguments: { q: 'one' } } }] },
+      { role: 'tool', content: 'found', tool_name: 'lookup', tool_call_id: 'call_1' }
+    ]
+    expect(translator.render_request(request)[:messages]).to eq(expected)
+  end
+
   describe '#options_for' do
     it 'does not reference max_thinking_tokens on Canonical::Params' do
       params = Legion::Extensions::Llm::Canonical::Params.build(temperature: 0.5)

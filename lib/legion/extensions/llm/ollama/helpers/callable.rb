@@ -176,9 +176,9 @@ module Legion
             def provider_config
               cfg = @instance_cfg.to_h.transform_keys(&:to_sym)
               base_url = cfg[:base_url] || cfg[:endpoint]
-              return {} unless base_url.is_a?(String) && !base_url.strip.empty?
-
-              { base_url: base_url }
+              cfg = cfg.except(:base_url, :endpoint)
+              cfg[:base_url] = base_url if base_url.is_a?(String) && !base_url.strip.empty?
+              cfg
             end
           end
         end

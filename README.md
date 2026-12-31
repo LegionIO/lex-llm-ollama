@@ -47,13 +47,19 @@ provider.disconnect
 
 Streaming retains Ollama's NDJSON protocol, tool and thinking chunks, shared
 response accumulation, usage, one terminal done chunk, and typed failures.
-Malformed JSON lines are reported through native exception handling.
+Assistant tool-call history and named results are preserved on subsequent turns.
+All tool calls in a native frame remain distinct, including repeated function
+names; a final frame is consumed even without a trailing newline. Malformed JSON
+lines are reported through native exception handling. Native error frames raise
+through the shared provider failure path and emit an error chunk without a
+successful terminal chunk.
 
 ## Retries and unsupported options
 
-Connections use the shared provider's configured `max_retries` and timeout
-settings. An ordinary call can perform multiple physical submissions. This adapter
-does not establish a one-physical-submission guarantee. The withdrawn
+Registry callables preserve explicitly configured `max_retries`, retry timing
+and timeout settings on the shared provider connection. Omitted controls retain
+the native connection defaults. An ordinary call can perform multiple physical
+submissions. This adapter does not establish a one-physical-submission guarantee. The withdrawn
 `submit_once` callable option is rejected whenever supplied, including `false`
 or `nil`, before provider dispatch. It is never forwarded or folded into model
 parameters. Operations requiring a stronger submission bound remain unavailable

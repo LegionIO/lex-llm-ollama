@@ -112,7 +112,7 @@ module Legion
             raise
           end
 
-          # Parse a single NDJSON chunk into a Legion::Extensions::Llm::Canonical::Chunk or nil.
+          # Parse one native frame into canonical chunks, or nil when it carries no delta.
           def parse_chunk(raw)
             return nil if raw.nil?
 
@@ -183,6 +183,14 @@ module Legion
             envelope[:schema] || envelope['schema'] || envelope
           end
 
+          # Canonical assistant history uses the same native tool-call shape
+          # at both request-render boundaries; arguments stay structured.
+          def tool_calls_for(tool_calls:, **)
+            Array(tool_calls).map do |call|
+              { id: call.id, function: { name: call.name, arguments: call.arguments } }.compact
+            end
+          end
+
           private
 
           attr_reader :config
@@ -214,6 +222,9 @@ module Legion
             result[:images] = images unless images.empty?
 
             result[:tool_call_id] = msg.tool_call_id if msg.tool_call_id
+            result[:tool_name] = msg.name if msg.role.to_sym == :tool && msg.name
+            tool_calls = tool_calls_for(tool_calls: msg.tool_calls)
+            result[:tool_calls] = tool_calls unless tool_calls.empty?
             result.compact
           end
 
@@ -359,11 +370,11 @@ module Legion
               function = function.transform_keys(&:to_sym) if function.is_a?(Hash)
 
               name = function[:name] || function['name']
-              id = call[:id] || call['id'] || name
+              id = call[:id] || call['id']
               args = parse_tool_arguments(function[:arguments] || function['arguments'])
 
               Legion::Extensions::Llm::Canonical::ToolCall.build(
-                id: id.to_s,
+                id: id&.to_s,
                 name: name.to_s,
                 arguments: args,
                 source: :client
@@ -410,39 +421,30 @@ module Legion
             chunk_stop_reason = done_reason ? map_stop_reason(done_reason, done) : nil
             chunk_usage = done ? build_chunk_usage(data) : nil
 
-            # Tool call delta
-            tool_calls = message[:tool_calls] || message['tool_calls']
-            unless Array(tool_calls).empty?
-              return build_tool_call_chunk(tool_calls, request_id,
-                                           stop_reason: chunk_stop_reason, usage: chunk_usage)
-            end
-
-            # Thinking delta
+            chunks = []
             thinking_content = message[:thinking] || message['thinking']
             unless thinking_content.to_s.empty?
-              return Legion::Extensions::Llm::Canonical::Chunk.thinking_delta(
-                delta: thinking_content.to_s,
-                request_id: request_id,
-                stop_reason: chunk_stop_reason,
-                usage: chunk_usage
+              chunks << Legion::Extensions::Llm::Canonical::Chunk.thinking_delta(
+                delta: thinking_content.to_s, request_id: request_id,
+                stop_reason: chunk_stop_reason, usage: chunk_usage
               )
             end
 
-            # Text delta — emit content even on done chunks (Ollama's final chunk may carry text)
             content = message[:content] || message['content']
             unless content.to_s.empty?
-              return Legion::Extensions::Llm::Canonical::Chunk.text_delta(
-                delta: content.to_s,
-                request_id: request_id,
-                stop_reason: chunk_stop_reason,
-                usage: chunk_usage
+              chunks << Legion::Extensions::Llm::Canonical::Chunk.text_delta(
+                delta: content.to_s, request_id: request_id,
+                stop_reason: chunk_stop_reason, usage: chunk_usage
               )
             end
 
-            # Done chunk (only when no content/thinking/tool_calls to emit)
-            return build_done_chunk(data, done_reason, request_id) if done
+            Array(message[:tool_calls] || message['tool_calls']).each do |call|
+              chunks << build_tool_call_chunk(call, request_id, stop_reason: chunk_stop_reason, usage: chunk_usage)
+            end
+            return build_done_chunk(data, done_reason, request_id) if done && chunks.empty?
+            return nil if chunks.empty?
 
-            nil
+            chunks.one? ? chunks.first : chunks
           end
 
           def build_chunk_usage(data)
@@ -462,31 +464,27 @@ module Legion
             )
           end
 
-          # Streaming tool-call fragment (the chunk fragment law): the delta
-          # carries { id:, name:, arguments: <String>, index: } — the
-          # StreamAccumulator correlates by wire id (recency fallback) and the
-          # ONE strict arguments parser runs on the assembled string (10 U2).
-          # Ollama re-sends the id with each growing chunk, so the accumulator
-          # replaces state per id — the final fragment is the complete call.
-          def build_tool_call_chunk(tool_calls, request_id, stop_reason: nil, usage: nil)
-            first_call = tool_calls.first
-            first_call = first_call.transform_keys(&:to_sym) if first_call.is_a?(Hash)
-            function = first_call[:function] || first_call['function'] || {}
-            function = function.transform_keys(&:to_sym) if function.is_a?(Hash)
-
-            arguments = function[:arguments] || function['arguments']
-            arguments = Legion::JSON.dump(arguments) if arguments.is_a?(::Hash)
+          # Native Ollama tool calls carry complete argument objects. Assign
+          # missing ids through the canonical owner so separate calls (including
+          # repeated function names) remain separate in the shared accumulator.
+          # Existing string fragments and provider-issued ids remain intact.
+          def build_tool_call_chunk(call, request_id, stop_reason: nil, usage: nil)
+            call = call.transform_keys(&:to_sym)
+            function = (call[:function] || {}).transform_keys(&:to_sym)
+            arguments = function[:arguments]
+            id = call[:id]
+            if arguments.is_a?(::Hash)
+              id ||= Legion::Extensions::Llm::Canonical::ToolCall.build(name: function[:name].to_s,
+                                                                        arguments: arguments).id
+              arguments = Legion::JSON.dump(arguments)
+            end
 
             Legion::Extensions::Llm::Canonical::Chunk.tool_call_delta(
               tool_call: {
-                id: first_call[:id] || first_call['id'],
-                name: function[:name] || function['name'],
-                arguments: arguments.to_s,
-                index: first_call[:index] || first_call['index']
+                id: id, name: function[:name], arguments: arguments.to_s,
+                index: call[:index] || function[:index]
               },
-              request_id: request_id,
-              stop_reason: stop_reason,
-              usage: usage
+              request_id: request_id, stop_reason: stop_reason, usage: usage
             )
           end
 

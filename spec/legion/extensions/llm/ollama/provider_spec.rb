@@ -203,6 +203,64 @@ RSpec.describe Legion::Extensions::Llm::Ollama::Provider do
       expect(response.thinking.content).to eq('step 1 step 2')
     end
 
+    it 'retains every tool call and co-present text/thinking from a native frame' do
+      calls = [
+        { function: { index: 0, name: 'lookup', arguments: { q: 'one' } } },
+        { function: { index: 1, name: 'lookup', arguments: { q: 'two' } } },
+        { id: 'wire_3', function: { index: 2, name: 'lookup', arguments: { q: 'three' } } }
+      ]
+      response, chunks = run_stream([
+                                      ndjson(message: { content: 'answer', thinking: 'reasoning', tool_calls: calls },
+                                             done: true, done_reason: 'stop', prompt_eval_count: 7, eval_count: 4)
+                                    ])
+      expect(response.text).to eq('answer')
+      expect(response.thinking.content).to eq('reasoning')
+      expect(response.tool_calls.map(&:arguments)).to eq([{ 'q' => 'one' }, { 'q' => 'two' }, { 'q' => 'three' }])
+      expect(response.tool_calls.map(&:id).uniq.size).to eq(3)
+      expect(response.tool_calls.last.id).to eq('wire_3')
+      expect(chunks.select(&:tool_call_delta?).map { |chunk| chunk.tool_call[:index] }).to eq([0, 1, 2])
+      expect(chunks.count(&:done?)).to eq(1)
+      expect(response.usage.input_tokens).to eq(7)
+    end
+
+    it 'preserves existing string fragments and their native function indexes' do
+      calls = [
+        { id: 'a', function: { index: 0, name: 'lookup', arguments: '{"q":' } },
+        { id: 'b', function: { index: 1, name: 'lookup', arguments: '{"q":' } },
+        { function: { index: 0, arguments: '"one"}' } },
+        { function: { index: 1, arguments: '"two"}' } }
+      ]
+      frames = calls.map { |call| ndjson(message: { tool_calls: [call] }) }
+      response, = run_stream(frames + [ndjson(done: true, done_reason: 'stop')])
+      expect(response.tool_calls.map(&:id)).to eq(%w[a b])
+      expect(response.tool_calls.map(&:arguments)).to eq([{ 'q' => 'one' }, { 'q' => 'two' }])
+    end
+
+    it 'drains a split final frame without a newline before publishing the terminal chunk' do
+      line = ndjson(message: { content: 'tail' }, done: true, done_reason: 'stop',
+                    prompt_eval_count: 7, eval_count: 4).chomp
+      response, chunks = run_stream([line[0, 17], line[17..]])
+      expect(response.text).to eq('tail')
+      expect(response.usage.output_tokens).to eq(4)
+      expect(chunks.count(&:done?)).to eq(1)
+      expect(chunks.last).to be_done
+    end
+
+    [true, false].each do |newline|
+      it "reports native in-band errors without a successful terminal chunk (newline: #{newline})" do
+        line = ndjson(error: 'Server busy')
+        line = line.chomp unless newline
+        chunks = []
+        provider.instance_variable_set(:@connection, fake_streaming_connection([line]))
+        messages = [Legion::Extensions::Llm::Canonical::Message.build(role: :user, content: 'hi')]
+        expect do
+          provider.stream_chat(messages, model: 'qwen3:8b') { |chunk| chunks << chunk }
+        end.to raise_error(Legion::Extensions::Llm::ServerError)
+        expect(chunks.count(&:error?)).to eq(1)
+        expect(chunks).not_to include(be_done)
+      end
+    end
+
     it 'raises the typed error and emits an error chunk on a non-200 stream' do
       chunks = []
       error_lines = [ndjson('error' => 'Server busy')]
@@ -248,6 +306,13 @@ final answer')
       expect(msg.usage).to be_a(Legion::Extensions::Llm::Canonical::Usage)
       expect(msg.usage.input_tokens).to eq(12)
       expect(msg.usage.output_tokens).to eq(6)
+    end
+
+    it 'gives separate canonical identities to repeated id-less native function calls' do
+      calls = %w[one two].map { |value| { 'function' => { 'name' => 'lookup', 'arguments' => { 'q' => value } } } }
+      response = completion_response(content: '', tool_calls: calls)
+      expect(response.tool_calls.map(&:id).uniq.size).to eq(2)
+      expect(response.tool_calls.map(&:arguments)).to eq([{ 'q' => 'one' }, { 'q' => 'two' }])
     end
 
     it 'maps the done_reason wire spelling to the canonical stop reason' do

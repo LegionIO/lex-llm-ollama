@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.13] - 2026-12-31
+
+### Fixed
+- Preserve explicitly configured connection retries and timeouts through registry callable construction without changing native defaults.
+- Render canonical assistant tool history and named tool results in both Ollama request paths.
+- Retain all native streaming tool calls, co-present text/thinking, and a final NDJSON frame without a trailing newline.
+- Route native in-band stream errors through the existing typed provider failure path, including a final error frame without a newline.
+
 ## [0.3.12] - 2026-12-31
 
 ### Fixed

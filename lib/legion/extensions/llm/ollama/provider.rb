@@ -177,6 +177,8 @@ module Legion
                 req.headers = additional_headers.merge(req.headers) unless additional_headers.empty?
                 req.options.on_data = ndjson_handler(buffer, accumulator, block)
               end
+              tail = buffer.strip
+              emit_ndjson_line(tail, accumulator, block) unless tail.empty?
             rescue StandardError => e
               block&.call(Legion::Extensions::Llm::Canonical::Chunk.error_chunk(error: e, request_id: nil))
               raise
@@ -225,6 +227,7 @@ module Legion
             parsed = Legion::JSON.load(line)
             return unless parsed.is_a?(Hash)
 
+            handle_json_error_chunk(line, nil) if parsed.key?(:error)
             emit_parsed_chunk(parsed, accumulator, block)
           rescue Legion::JSON::ParseError => e
             handle_exception(e, level: :warn, handled: true, operation: 'ollama.stream_parse')
@@ -253,6 +256,9 @@ module Legion
               images = image_payloads(content)
               payload[:images] = images unless images.empty?
               payload[:tool_call_id] = message.tool_call_id if message.role.to_sym == :tool && message.tool_call_id
+              payload[:tool_name] = message.name if message.role.to_sym == :tool && message.name
+              tool_calls = translator.tool_calls_for(tool_calls: message.tool_calls)
+              payload[:tool_calls] = tool_calls unless tool_calls.empty?
               payload
             end
           end
